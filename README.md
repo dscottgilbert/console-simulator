@@ -1,2 +1,175 @@
 # console-simulator
+
 Simulate device serial consoles to test SLC9000 Discovery feature
+
+`console_sim.py` emulates a Cisco IOS / IOS-XE serial console. It is intended as a
+test target for console servers (such as the Lantronix SLC 9000) that auto-detect
+baud rate, fingerprint the attached device, log in, and query it.
+
+## Features
+
+- Runs on a real serial port (via pyserial) or on a TCP port (for testing with `telnet` / `nc`)
+- Cisco-style console behaviour:
+  - "Press RETURN to get started" and User Access Verification
+  - Username/Password, line password, or no login; enable secret
+  - User EXEC, privileged EXEC and config prompts
+  - Command abbreviation, `?` help, Tab completion
+  - `--More--` paging, `% Invalid input detected at '^' marker.`
+  - Ctrl-C / Ctrl-Z handling
+  - Output filters (`| include`, `exclude`, `begin`, `section`, `count`)
+- Built-in device profiles with realistic `show version`, `show inventory`,
+  `show running-config`, etc.
+- Profiles can be dumped to JSON, edited, and loaded back; custom command output
+  can be added per profile
+- Logs every command received and flags commands it does not know. It also notices
+  non-ASCII bytes (the console server probing at a different baud rate) and, on
+  serial, changes in the modem control lines
+- Prints a summary of unsupported commands when it exits
+
+## Requirements
+
+- Python 3.8+
+- [pyserial](https://pypi.org/project/pyserial/), only needed for serial mode:
+
+  ```
+  pip install pyserial
+  ```
+
+## Quick start
+
+```bash
+# Real serial port (e.g. a USB-serial adapter cabled to the console server)
+python3 console_sim.py --port /dev/ttyUSB0 --baud 9600 --profile c9300
+
+# Windows, 115200 baud, no login
+python3 console_sim.py --port COM3 --baud 115200 --login none
+
+# TCP mode, no hardware needed
+python3 console_sim.py --tcp 2323
+telnet localhost 2323
+```
+
+Press Return once connected to start the session. The default credentials are
+username `cisco`, password `cisco`, enable secret `cisco`.
+
+## Built-in profiles
+
+| Name      | Device                        | PID               | Version |
+|-----------|-------------------------------|-------------------|---------|
+| `c2960x`  | Catalyst 2960-X switch, IOS   | WS-C2960X-48FPD-L | 15.2(7)E8 |
+| `isr4331` | ISR 4331 router, IOS-XE       | ISR4331/K9        | 17.6.5  |
+| `c9300`   | Catalyst 9300 switch, IOS-XE  | C9300-48P         | 17.9.4a |
+
+List them with `--list-profiles`. The default is `c9300`.
+
+### Custom profiles
+
+Dump a built-in profile to JSON, edit it, and load it back:
+
+```bash
+python3 console_sim.py --dump-profile isr4331 > my_router.json
+python3 console_sim.py --port /dev/ttyUSB0 --profile-file my_router.json
+```
+
+The JSON file's `base` key selects the built-in profile to start from; any other
+keys override that profile's values (hostname, serial, version, interfaces,
+inventory, and so on).
+
+To add output for extra commands, put them in the `commands` map:
+
+```json
+{
+  "base": "c9300",
+  "hostname": "LAB-SW1",
+  "commands": {
+    "show environment": "Switch 1 FAN is OK\nSwitch 1 TEMPERATURE is OK\n"
+  }
+}
+```
+
+`--hostname` and `--serial` override the profile from the command line.
+
+## Command-line options
+
+**Where to listen** (one required)
+
+| Option        | Description                                  | Default     |
+|---------------|----------------------------------------------|-------------|
+| `--port DEV`  | Serial device, e.g. `/dev/ttyUSB0` or `COM3` |             |
+| `--tcp PORT`  | Listen on a TCP port instead                 |             |
+| `--bind ADDR` | TCP bind address                             | `127.0.0.1` |
+
+**Serial settings**
+
+| Option                    | Description                   | Default |
+|---------------------------|-------------------------------|---------|
+| `--baud`                  | Baud rate                     | `9600`  |
+| `--bytesize`              | 5, 6, 7 or 8                  | `8`     |
+| `--parity`                | `N`, `E`, `O`, `M` or `S`     | `N`     |
+| `--stopbits`              | 1, 1.5 or 2                   | `1`     |
+| `--xonxoff`               | Software flow control         | off     |
+| `--rtscts`                | Hardware flow control         | off     |
+| `--no-dtr` / `--no-rts`   | Leave DTR / RTS deasserted    | asserted |
+
+**Device**
+
+| Option                | Description                                  |
+|-----------------------|----------------------------------------------|
+| `--profile NAME`      | Built-in profile (default `c9300`)           |
+| `--profile-file FILE` | JSON profile                                 |
+| `--hostname NAME`     | Override profile hostname                    |
+| `--serial SN`         | Override profile serial number               |
+| `--list-profiles`     | List built-in profiles and exit              |
+| `--dump-profile NAME` | Print a profile as JSON and exit             |
+
+**Console login**
+
+| Option            | Description                                                         | Default |
+|-------------------|---------------------------------------------------------------------|---------|
+| `--login MODE`    | `none` = straight to prompt, `line` = Password only, `local` = Username/Password | `local` |
+| `--username`      | Login username                                                      | `cisco` |
+| `--password`      | Login / line password                                               | `cisco` |
+| `--privilege`     | Privilege level after login (1 or 15)                               | `1`     |
+| `--enable-secret` | Enable secret (`''` = enable without a password)                    | `cisco` |
+| `--exec-timeout`  | Minutes of inactivity before logout (0 = never)                     | `0`     |
+
+**Misc**
+
+| Option               | Description                                          |
+|----------------------|------------------------------------------------------|
+| `--no-log-messages`  | Don't print `%SYS-5-CONFIG_I` style messages to the console |
+| `--log-file FILE`    | Also write the activity log to a file                |
+| `--trace`            | Log every byte in and out                            |
+
+## Supported commands
+
+EXEC: `show version`, `show inventory`, `show running-config`, `show startup-config`,
+`show ip interface brief`, `show interfaces`, `show clock`, `show users`,
+`show privilege`, `show history`, `show terminal`, `show license udi`, `dir`,
+`terminal length`, `terminal width`, `enable`, `disable`, `exit`, `ping`,
+`configure terminal`, `write memory`, `copy running-config startup-config`.
+
+Config mode accepts `hostname`, `enable secret|password` and `username`
+(which take effect immediately); other config lines are stored and appear in
+`show running-config`.
+
+Anything the simulator doesn't recognise is logged, and the list of unsupported
+commands is printed when the simulator exits. Use that list to decide what to add
+to a profile's `commands` map.
+
+## Logging
+
+Activity is logged to stderr (and optionally `--log-file`): connections, login
+attempts, state changes, every command received, ignored non-ASCII bytes, and
+modem signal changes (CTS/DSR/CD/RI) in serial mode. With `--trace`, every byte
+sent and received is logged too.
+
+## Testing SLC9000 Discovery
+
+1. Cable the simulator's serial adapter to a port on the SLC.
+2. Start the simulator with the baud rate and login settings you want to test, e.g.
+   `python3 console_sim.py --port /dev/ttyUSB0 --baud 115200 --profile isr4331`.
+3. Run Discovery on that port from the SLC.
+4. Watch the simulator's log. Non-ASCII bytes indicate the SLC probing at a
+   different baud rate; login attempts and commands show the SLC fingerprinting
+   the device.
