@@ -1,0 +1,1397 @@
+#!/usr/bin/env python3
+"""
+cisco_console_sim.py - Simulate a Cisco IOS / IOS-XE serial console.
+
+Intended as a test target for console servers (e.g. Lantronix SLC 9000) that
+auto-detect baud rate, fingerprint the attached device, log in, and query it.
+
+Features
+  * Runs on a real serial port (pyserial) or a TCP port (for testing with telnet/nc)
+  * Cisco-style console behaviour: "Press RETURN to get started", User Access
+    Verification, Username/Password, enable secret, user/priv EXEC and config
+    prompts, command abbreviation, '?' help, Tab completion, --More-- paging,
+    "% Invalid input detected at '^' marker.", Ctrl-C / Ctrl-Z, output filters
+    (| include / exclude / begin / section / count)
+  * Built-in device profiles (Catalyst 2960-X, ISR 4331, Catalyst 9300) with
+    realistic show version / show inventory / show running-config etc.
+  * Profiles can be dumped to JSON, edited, and loaded back; custom command
+    output can be added per profile
+  * Logs every command received, flags commands it does not know, notices
+    non-ASCII bytes (the console server probing at a different baud rate) and,
+    on serial, changes in the modem control lines
+
+Requires: Python 3.8+, pyserial (only for serial mode):  pip install pyserial
+
+Examples
+  python3 cisco_console_sim.py --port /dev/ttyUSB0 --baud 9600 --profile c9300
+  python3 cisco_console_sim.py --port COM3 --baud 115200 --login none
+  python3 cisco_console_sim.py --tcp 2323          # then: telnet localhost 2323
+  python3 cisco_console_sim.py --dump-profile isr4331 > my_router.json
+  python3 cisco_console_sim.py --port /dev/ttyUSB0 --profile-file my_router.json
+"""
+
+import argparse
+import copy
+import datetime
+from datetime import timezone
+import json
+import logging
+import re
+import select
+import socket
+import sys
+import time
+
+CRLF = "\r\n"
+SUPPRESS = object()  # handler return value: don't print a prompt afterwards
+
+log = logging.getLogger("ciscosim")
+
+
+# --------------------------------------------------------------------------
+# Device profiles
+# --------------------------------------------------------------------------
+
+def _range_ifaces(prefix, start, end, up=()):
+    out = []
+    for i in range(start, end + 1):
+        name = f"{prefix}{i}"
+        st = "up" if i in up else "down"
+        out.append([name, "", "", st, st])
+    return out
+
+
+PROFILES = {
+    "c2960x": {
+        "description": "Catalyst 2960-X switch, IOS 15.2",
+        "hostname": "SW-2960X",
+        "pid": "WS-C2960X-48FPD-L",
+        "vid": "V05",
+        "serial": "FOC1932X1AB",
+        "mac": "a0b4.3c5d.6e00",
+        "version": "15.2(7)E8",
+        "image": "c2960x-universalk9-mz.152-7.E8.bin",
+        "os_type": "IOS",
+        "show_version_template": "c2960x",
+        "uptime_seconds": 18 * 86400 + 4 * 3600 + 27 * 60,
+        "interfaces": [["Vlan1", "10.0.0.11", "255.255.255.0", "up", "up"],
+                       ["FastEthernet0", "", "", "down", "down"]]
+        + _range_ifaces("GigabitEthernet1/0/", 1, 52, up=(1, 2, 49)),
+        "inventory": [
+            ["1", "WS-C2960X-48FPD-L", "WS-C2960X-48FPD-L", "V05", "{serial}"],
+            ["GigabitEthernet1/0/49", "1000BaseSX SFP", "GLC-SX-MMD", "V01", "AGM19210ABC"],
+        ],
+        "commands": {},
+    },
+    "isr4331": {
+        "description": "ISR 4331 router, IOS-XE 17.6",
+        "hostname": "RTR-4331",
+        "pid": "ISR4331/K9",
+        "vid": "V04",
+        "serial": "FDO21520XYZ",
+        "mac": "00a3.d1f2.4b80",
+        "version": "17.6.5",
+        "image": "isr4300-universalk9.17.06.05.SPA.bin",
+        "os_type": "IOS-XE",
+        "show_version_template": "isr4k",
+        "uptime_seconds": 42 * 86400 + 7 * 3600 + 3 * 60,
+        "interfaces": [
+            ["GigabitEthernet0/0/0", "192.0.2.1", "255.255.255.252", "up", "up"],
+            ["GigabitEthernet0/0/1", "10.10.0.1", "255.255.255.0", "up", "up"],
+            ["GigabitEthernet0/0/2", "", "", "administratively down", "down"],
+            ["GigabitEthernet0", "", "", "administratively down", "down"],
+        ],
+        "inventory": [
+            ["Chassis", "Cisco ISR4331 Chassis", "ISR4331/K9", "V04", "{serial}"],
+            ["Power Supply Module 0", "250W AC Power Supply for Cisco ISR 4330",
+             "PWR-4330-AC", "V02", "PST2150N1AB"],
+            ["module 0", "Cisco ISR4331 Built-In NIM controller", "ISR4331/K9", "", ""],
+            ["module R0", "Cisco ISR4331 Route Processor", "ISR4331/K9", "V04", "FOC21503ABC"],
+            ["module F0", "Cisco ISR4331 Forwarding Processor", "ISR4331/K9", "", ""],
+        ],
+        "commands": {},
+    },
+    "c9300": {
+        "description": "Catalyst 9300 switch, IOS-XE 17.9",
+        "hostname": "SW-9300",
+        "pid": "C9300-48P",
+        "vid": "V02",
+        "serial": "FOC2345X0AB",
+        "mac": "f87b.2041.9a00",
+        "version": "17.9.4a",
+        "image": "packages.conf",
+        "os_type": "IOS-XE",
+        "show_version_template": "c9300",
+        "uptime_seconds": 120 * 86400 + 11 * 3600 + 52 * 60,
+        "interfaces": [["Vlan1", "10.0.0.21", "255.255.255.0", "up", "up"],
+                       ["GigabitEthernet0/0", "", "", "down", "down"]]
+        + _range_ifaces("GigabitEthernet1/0/", 1, 48, up=(1, 2, 3))
+        + _range_ifaces("GigabitEthernet1/1/", 1, 4)
+        + _range_ifaces("TenGigabitEthernet1/1/", 1, 8, up=(1,)),
+        "inventory": [
+            ["c93xx Stack", "c93xx Stack", "C9300-48P", "V02", "{serial}"],
+            ["Switch 1", "C9300-48P", "C9300-48P", "V02", "{serial}"],
+            ["Switch 1 - Power Supply A", "Switch 1 - Power Supply A",
+             "PWR-C1-715WAC", "V02", "LIT23210AB1"],
+            ["Switch 1 FRU Uplink Module 1", "8x10G Uplink Module",
+             "C9300-NM-8X", "V02", "FOC23400XY1"],
+        ],
+        "commands": {},
+    },
+}
+
+
+VERSION_TEMPLATES = {
+    "c2960x": """\
+Cisco IOS Software, C2960X Software (C2960X-UNIVERSALK9-M), Version {version}, RELEASE SOFTWARE (fc3)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2022 by Cisco Systems, Inc.
+Compiled Thu 17-Mar-22 03:10 by prod_rel_team
+
+ROM: Bootstrap program is C2960X boot loader
+BOOTLDR: C2960X Boot Loader (C2960X-HBOOT-M) Version 15.2(7r)E2, RELEASE SOFTWARE (fc1)
+
+{hostname} uptime is {uptime}
+System returned to ROM by power-on
+System restarted at {restarted}
+System image file is "flash:{image}"
+Last reload reason: power-on
+
+
+cisco {pid} (APM86XXX) processor (revision B0) with 524288K bytes of memory.
+Processor board ID {serial}
+Last reset from power-on
+1 Virtual Ethernet interface
+1 FastEthernet interface
+52 Gigabit Ethernet interfaces
+The password-recovery mechanism is enabled.
+
+512K bytes of flash-simulated non-volatile configuration memory.
+Base ethernet MAC Address       : {mac_colon}
+Motherboard assembly number     : 73-15800-08
+Power supply part number        : 341-0528-03
+Motherboard serial number       : FOC19310ABC
+Power supply serial number      : LIT19310XYZ
+Model revision number           : B0
+Motherboard revision number     : B0
+Model number                    : {pid}
+Daughterboard assembly number   : 73-14200-02
+Daughterboard serial number     : FOC19300DEF
+System serial number            : {serial}
+Top Assembly Part Number        : 68-100000-06
+Top Assembly Revision Number    : A0
+Version ID                      : {vid}
+CLEI Code Number                : CMM1N00ARB
+Hardware Board Revision Number  : 0x13
+
+
+Switch Ports Model                     SW Version            SW Image
+------ ----- -----                     ----------            ----------
+*    1 52    {pid:<24}  {version:<21} C2960X-UNIVERSALK9-M
+
+
+Configuration register is 0xF
+""",
+    "isr4k": """\
+Cisco IOS XE Software, Version {version_xe}
+Cisco IOS Software [Bengaluru], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version {version}, RELEASE SOFTWARE (fc2)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2023 by Cisco Systems, Inc.
+Compiled Tue 14-Feb-23 14:52 by mcpre
+
+
+ROM: 16.12(2r)
+
+{hostname} uptime is {uptime}
+Uptime for this control processor is {uptime}
+System returned to ROM by Reload Command
+System restarted at {restarted}
+System image file is "bootflash:{image}"
+Last reload reason: Reload Command
+
+
+Technology Package License Information:
+
+-----------------------------------------------------------------
+Technology    Type             Technology-package Technology-package
+                               Current            Next Reboot
+-----------------------------------------------------------------
+Smart License Perpetual        appxk9             appxk9
+Smart License Subscription     None               None
+
+The current crypto throughput level is 250000 kbps
+
+
+Smart Licensing Status: Smart Licensing Using Policy
+
+cisco {pid} (1RU) processor with 1795979K/6147K bytes of memory.
+Processor board ID {serial}
+Router operating mode: Autonomous
+3 Gigabit Ethernet interfaces
+32768K bytes of non-volatile configuration memory.
+4194304K bytes of physical memory.
+3223551K bytes of flash memory at bootflash:.
+
+Configuration register is 0x2102
+""",
+    "c9300": """\
+Cisco IOS XE Software, Version {version_xe}
+Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version {version}, RELEASE SOFTWARE (fc3)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2023 by Cisco Systems, Inc.
+Compiled Fri 20-Oct-23 10:44 by mcpre
+
+
+ROM: IOS-XE ROMMON
+BOOTLDR: System Bootstrap, Version 17.9.1r[FC2], RELEASE SOFTWARE (P)
+
+{hostname} uptime is {uptime}
+Uptime for this control processor is {uptime}
+System returned to ROM by Reload Command
+System restarted at {restarted}
+System image file is "flash:{image}"
+Last reload reason: Reload Command
+
+
+Technology Package License Information:
+
+------------------------------------------------------------------------------
+Technology-package                                     Technology-package
+Current                        Type                       Next reboot
+------------------------------------------------------------------------------
+network-advantage       Smart License                    network-advantage
+dna-advantage           Subscription Smart License       dna-advantage
+
+
+Smart Licensing Status: Smart Licensing Using Policy
+
+cisco {pid} (X86) processor with 1336697K/6147K bytes of memory.
+Processor board ID {serial}
+1 Virtual Ethernet interface
+52 Gigabit Ethernet interfaces
+8 Ten Gigabit Ethernet interfaces
+2048K bytes of non-volatile configuration memory.
+8388608K bytes of physical memory.
+1638400K bytes of Crash Files at crashinfo:.
+11264000K bytes of Flash at flash:.
+
+Base Ethernet MAC Address          : {mac_colon}
+Motherboard Assembly Number        : 73-18271-03
+Motherboard Serial Number          : FOC23450XYZ
+Model Revision Number              : A0
+Motherboard Revision Number        : A0
+Model Number                       : {pid}
+System Serial Number               : {serial}
+CLEI Code Number                   : INM1A00ARA
+
+
+Switch Ports Model              SW Version        SW Image              Mode
+------ ----- -----              ----------        ----------            ----
+*    1 64    {pid:<18} {version_xe:<17} CAT9K_IOSXE           INSTALL
+
+
+Configuration register is 0x102
+""",
+}
+
+
+def xe_version(v):
+    """17.6.5 -> 17.06.05, 17.9.4a -> 17.09.04a"""
+    parts = v.split(".")
+    out = [parts[0]]
+    for p in parts[1:]:
+        m = re.match(r"(\d+)(.*)", p)
+        out.append(f"{int(m.group(1)):02d}{m.group(2)}" if m else p)
+    return ".".join(out)
+
+
+def cisco_uptime(seconds):
+    seconds = int(seconds)
+    units = [("year", 365 * 86400), ("week", 7 * 86400), ("day", 86400),
+             ("hour", 3600), ("minute", 60)]
+    parts = []
+    for name, size in units:
+        n, seconds = divmod(seconds, size)
+        if n or name == "minute":
+            if n or not parts:
+                parts.append(f"{n} {name}{'' if n == 1 else 's'}")
+    return ", ".join(parts)
+
+
+def mask_to_prefix(mask):
+    return sum(bin(int(o)).count("1") for o in mask.split("."))
+
+
+# --------------------------------------------------------------------------
+# Command tree
+# --------------------------------------------------------------------------
+
+class Node:
+    """A keyword in the command tree.
+
+    args: "none" (no trailing args), "optional", "required"
+    """
+
+    def __init__(self, help="", fn=None, priv=1, args="none", children=None):
+        self.help = help
+        self.fn = fn
+        self.priv = priv
+        self.args = args
+        self.children = children or {}
+
+
+# --------------------------------------------------------------------------
+# Transports
+# --------------------------------------------------------------------------
+
+class SerialTransport:
+    def __init__(self, port, baud, bytesize, parity, stopbits, xonxoff, rtscts, dtr, rts):
+        try:
+            import serial  # noqa
+        except ImportError:
+            sys.exit("pyserial is required for serial mode:  pip install pyserial")
+        import serial
+        try:
+            self.ser = serial.Serial(
+                port=port, baudrate=baud, bytesize=bytesize, parity=parity,
+                stopbits=stopbits, xonxoff=xonxoff, rtscts=rtscts, timeout=0)
+        except serial.SerialException as e:
+            sys.exit(f"Cannot open serial port: {e}")
+        # Assert DTR/RTS so the console server sees "something is connected".
+        try:
+            self.ser.dtr = dtr
+            self.ser.rts = rts
+        except Exception as e:  # some adapters / ptys don't support modem control
+            log.warning("Could not set DTR/RTS: %s", e)
+        self._signals = None
+        log.info("Serial %s open at %d %d%s%s (dtr=%s rts=%s)", port, baud, bytesize,
+                 parity, stopbits, dtr, rts)
+
+    def read(self, timeout):
+        end = time.time() + timeout
+        while True:
+            n = self.ser.in_waiting
+            if n:
+                return self.ser.read(n)
+            if time.time() >= end:
+                return b""
+            time.sleep(0.01)
+
+    def write(self, data):
+        self.ser.write(data)
+
+    def take_new_connection(self):
+        return False
+
+    def take_disconnect(self):
+        return False
+
+    def signal_changes(self):
+        try:
+            cur = {"CTS": self.ser.cts, "DSR": self.ser.dsr, "CD": self.ser.cd, "RI": self.ser.ri}
+        except Exception:
+            return None
+        if cur != self._signals:
+            prev, self._signals = self._signals, cur
+            return prev, cur
+        return None
+
+
+class TcpTransport:
+    """Single-client TCP listener, handy for testing with telnet or nc."""
+
+    def __init__(self, port, bind="127.0.0.1"):
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind((bind, port))
+        self.srv.listen(1)
+        self.client = None
+        self._new = False
+        self._gone = False
+        self._tstate = 0
+        log.info("Listening on tcp %s:%d (telnet %s %d)", bind, port, bind, port)
+
+    def read(self, timeout):
+        if self.client is None:
+            r, _, _ = select.select([self.srv], [], [], timeout)
+            if r:
+                self.client, addr = self.srv.accept()
+                log.info("TCP client connected from %s:%d", *addr)
+                # IAC WILL ECHO, IAC WILL SUPPRESS-GO-AHEAD -> char-at-a-time telnet
+                self.client.sendall(bytes([255, 251, 1, 255, 251, 3]))
+                self._new = True
+            return b""
+        r, _, _ = select.select([self.client], [], [], timeout)
+        if not r:
+            return b""
+        try:
+            data = self.client.recv(4096)
+        except OSError:
+            data = b""
+        if not data:
+            log.info("TCP client disconnected")
+            self.client.close()
+            self.client = None
+            self._gone = True
+            return b""
+        return self._strip_telnet(data)
+
+    def _strip_telnet(self, data):
+        out = bytearray()
+        for b in data:
+            s = self._tstate
+            if s == 0:
+                if b == 255:
+                    self._tstate = 1
+                else:
+                    out.append(b)
+            elif s == 1:
+                if b == 255:
+                    out.append(255)
+                    self._tstate = 0
+                elif b in (251, 252, 253, 254):
+                    self._tstate = 2
+                elif b == 250:
+                    self._tstate = 3
+                else:
+                    self._tstate = 0
+            elif s == 2:
+                self._tstate = 0
+            elif s == 3:
+                if b == 255:
+                    self._tstate = 4
+            elif s == 4:
+                self._tstate = 0 if b == 240 else 3
+        return bytes(out)
+
+    def write(self, data):
+        if self.client:
+            try:
+                self.client.sendall(data)
+            except OSError:
+                pass
+
+    def take_new_connection(self):
+        n, self._new = self._new, False
+        return n
+
+    def take_disconnect(self):
+        g, self._gone = self._gone, False
+        return g
+
+    def signal_changes(self):
+        return None
+
+
+# --------------------------------------------------------------------------
+# Console session
+# --------------------------------------------------------------------------
+
+IDLE, LOGIN_USER, LOGIN_PASS, LINE_PASS, ENABLE_PASS, CLI, MORE, CONFIRM = range(8)
+STATE_NAMES = ["IDLE", "LOGIN_USER", "LOGIN_PASS", "LINE_PASS", "ENABLE_PASS", "CLI",
+               "MORE", "CONFIRM"]
+MORE_PROMPT = " --More-- "
+
+SUBMODES = {"interface": "config-if", "line": "config-line", "router": "config-router",
+            "vlan": "config-vlan", "ip": None}
+
+
+class Session:
+    def __init__(self, transport, profile, opts):
+        self.t = transport
+        self.p = profile
+        self.o = opts
+        self.boot_time = time.time() - int(profile.get("uptime_seconds", 0))
+        self.hostname = profile["hostname"]
+        self.enable_secret = opts.enable_secret or ""
+        self.line_password = opts.password
+        self.users = {opts.username: [opts.password, opts.privilege]}
+        self.extra_config = []
+        self.last_config_change = None
+        self.unknown_commands = {}
+        self.exec_tree = self._build_exec_tree()
+        self.reset()
+
+    # ---- state -----------------------------------------------------------
+    def reset(self):
+        self.state = IDLE
+        self.buf = ""
+        self.priv = 1
+        self.mode = "exec"
+        self.submode = None
+        self.term_len = 24
+        self.term_width = 80
+        self.history = []
+        self.attempts = 0
+        self.more_lines = []
+        self.confirm_cb = None
+        self.last_cr = False
+        self.user = ""
+        self.pending_user = ""
+        self.idle_crs = 0
+        self.last_activity = time.time()
+
+    def prompt(self):
+        if self.mode == "exec":
+            return self.hostname + ("#" if self.priv >= 15 else ">")
+        return f"{self.hostname}({self.submode or 'config'})#"
+
+    def write(self, s):
+        if self.o.trace:
+            log.debug("TX %r", s)
+        self.t.write(s.encode("latin-1", "replace"))
+
+    def set_state(self, st):
+        if st != self.state:
+            log.debug("state %s -> %s", STATE_NAMES[self.state], STATE_NAMES[st])
+        self.state = st
+
+    # ---- input -----------------------------------------------------------
+    def feed(self, data):
+        if self.o.trace:
+            log.debug("RX %r", data)
+        junk = 0
+        for b in data:
+            self.last_activity = time.time()
+            if b == 0:
+                continue
+            if b == 0x0A and self.last_cr:
+                self.last_cr = False
+                continue
+            self.last_cr = (b == 0x0D)
+            if b in (0x0D, 0x0A):
+                ch = "\r"
+            elif b > 0x7F:
+                junk += 1
+                continue
+            else:
+                ch = chr(b)
+            self.handle_char(ch)
+        if junk:
+            log.info("Ignored %d non-ASCII byte(s) - likely the console server probing at "
+                     "a different baud rate", junk)
+
+    def handle_char(self, ch):
+        st = self.state
+        if st == IDLE:
+            if ch == "\r":
+                self.idle_crs += 1
+                log.info("RX <CR> while idle (#%d) - starting console session", self.idle_crs)
+                self.start_session()
+        elif st in (LOGIN_USER, LOGIN_PASS, LINE_PASS, ENABLE_PASS, CONFIRM):
+            self.handle_text_entry(ch)
+        elif st == MORE:
+            self.handle_more(ch)
+        elif st == CLI:
+            self.handle_cli(ch)
+
+    def handle_text_entry(self, ch):
+        echo = self.state in (LOGIN_USER, CONFIRM)
+        if ch == "\r":
+            text, self.buf = self.buf, ""
+            self.write(CRLF)
+            {LOGIN_USER: self.on_username, LOGIN_PASS: self.on_login_password,
+             LINE_PASS: self.on_line_password, ENABLE_PASS: self.on_enable_password,
+             CONFIRM: self.on_confirm}[self.state](text)
+        elif ch in ("\x08", "\x7f"):
+            if self.buf:
+                self.buf = self.buf[:-1]
+                if echo:
+                    self.write("\b \b")
+        elif ch == "\x03" and self.state in (ENABLE_PASS, CONFIRM):
+            self.buf = ""
+            self.write(CRLF)
+            self.set_state(CLI)
+            self.write(self.prompt())
+        elif " " <= ch <= "~":
+            self.buf += ch
+            if echo:
+                self.write(ch)
+
+    # ---- login -----------------------------------------------------------
+    def start_session(self):
+        self.attempts = 0
+        mode = self.o.login
+        if mode == "none":
+            self.priv = 1
+            self.user = ""
+            self.set_state(CLI)
+            self.write(CRLF + self.prompt())
+        elif mode == "line":
+            self.write(CRLF + CRLF + "User Access Verification" + CRLF + CRLF + "Password: ")
+            self.set_state(LINE_PASS)
+        else:
+            self.write(CRLF + CRLF + "User Access Verification" + CRLF + CRLF + "Username: ")
+            self.set_state(LOGIN_USER)
+
+    def on_username(self, text):
+        self.pending_user = text
+        log.info("Login attempt: username=%r", text)
+        self.write("Password: ")
+        self.set_state(LOGIN_PASS)
+
+    def on_login_password(self, text):
+        u = self.users.get(self.pending_user)
+        if u and u[0] == text:
+            self.user = self.pending_user
+            self.priv = int(u[1])
+            log.info("Login OK: user=%s privilege=%d", self.user, self.priv)
+            self.set_state(CLI)
+            self.write(CRLF + self.prompt())
+            return
+        self.attempts += 1
+        log.info("Login FAILED for %r (attempt %d)", self.pending_user, self.attempts)
+        self.write(CRLF + "% Login invalid" + CRLF + CRLF)
+        if self.attempts >= 3:
+            self.end_session(banner=True)
+        else:
+            self.write("Username: ")
+            self.set_state(LOGIN_USER)
+
+    def on_line_password(self, text):
+        if text == self.line_password:
+            self.priv = 1
+            log.info("Line password OK")
+            self.set_state(CLI)
+            self.write(CRLF + self.prompt())
+            return
+        self.attempts += 1
+        log.info("Line password FAILED (attempt %d)", self.attempts)
+        if self.attempts >= 3:
+            self.write("% Bad passwords" + CRLF)
+            self.end_session(banner=True)
+        else:
+            self.write("Password: ")
+
+    def on_enable_password(self, text):
+        if text == self.enable_secret:
+            self.priv = 15
+            log.info("enable OK")
+            self.set_state(CLI)
+            self.write(self.prompt())
+            return
+        self.attempts += 1
+        log.info("enable password FAILED (attempt %d)", self.attempts)
+        if self.attempts >= 3:
+            self.write("% Bad secrets" + CRLF + CRLF)
+            self.set_state(CLI)
+            self.write(self.prompt())
+        else:
+            self.write("Password: ")
+
+    def on_confirm(self, text):
+        cb, self.confirm_cb = self.confirm_cb, None
+        self.set_state(CLI)
+        out = cb(text) if cb else None
+        if out:
+            self.emit(out)
+        else:
+            self.write(self.prompt())
+
+    def end_session(self, banner=True):
+        log.info("Session ended")
+        if banner:
+            self.write(CRLF + f"{self.hostname} con0 is now available" + CRLF * 6 +
+                       "Press RETURN to get started." + CRLF * 2)
+        cfg_keep = (self.hostname, self.enable_secret)
+        self.reset()
+        self.hostname, self.enable_secret = cfg_keep
+
+    def tick(self):
+        if self.o.exec_timeout and self.state != IDLE:
+            if time.time() - self.last_activity > self.o.exec_timeout * 60:
+                log.info("exec-timeout expired")
+                self.write(CRLF)
+                self.end_session(banner=True)
+
+    # ---- CLI line editing ------------------------------------------------
+    def handle_cli(self, ch):
+        if ch == "\r":
+            line, self.buf = self.buf, ""
+            self.write(CRLF)
+            self.execute(line)
+        elif ch in ("\x08", "\x7f"):
+            if self.buf:
+                self.buf = self.buf[:-1]
+                self.write("\b \b")
+        elif ch == "\x15":  # Ctrl-U
+            self.write("\b \b" * len(self.buf))
+            self.buf = ""
+        elif ch == "\x17":  # Ctrl-W
+            new = re.sub(r"\S+\s*$", "", self.buf)
+            self.write("\b \b" * (len(self.buf) - len(new)))
+            self.buf = new
+        elif ch == "\x03":  # Ctrl-C
+            self.buf = ""
+            if self.mode != "exec":
+                self.exit_config()
+            self.write(CRLF + self.prompt())
+        elif ch == "\x1a":  # Ctrl-Z
+            if self.mode != "exec":
+                self.buf = ""
+                self.write("^Z" + CRLF)
+                self.exit_config()
+                self.write(self.prompt())
+        elif ch == "?":
+            self.show_help()
+        elif ch == "\t":
+            self.complete()
+        elif " " <= ch <= "~":
+            self.buf += ch
+            self.write(ch)
+
+    def handle_more(self, ch):
+        erase = "\b" * len(MORE_PROMPT) + " " * len(MORE_PROMPT) + "\b" * len(MORE_PROMPT)
+        self.write(erase)
+        if ch == " ":
+            n = max(1, self.term_len - 1)
+        elif ch == "\r":
+            n = 1
+        else:
+            self.more_lines = []
+            self.set_state(CLI)
+            self.write(self.prompt())
+            return
+        chunk, self.more_lines = self.more_lines[:n], self.more_lines[n:]
+        self.write(CRLF.join(chunk) + CRLF)
+        if self.more_lines:
+            self.write(MORE_PROMPT)
+        else:
+            self.set_state(CLI)
+            self.write(self.prompt())
+
+    def emit(self, text, filters=None):
+        """Write command output with filters and --More-- paging, then the prompt."""
+        lines = text.replace("\r\n", "\n").split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        for kind, pat in (filters or []):
+            lines = self.apply_filter(lines, kind, pat)
+        if self.term_len == 0 or len(lines) < self.term_len:
+            if lines:
+                self.write(CRLF.join(lines) + CRLF)
+            self.set_state(CLI)
+            self.write(self.prompt())
+            return
+        page = self.term_len - 1
+        self.write(CRLF.join(lines[:page]) + CRLF + MORE_PROMPT)
+        self.more_lines = lines[page:]
+        self.set_state(MORE)
+
+    @staticmethod
+    def apply_filter(lines, kind, pat):
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            rx = re.compile(re.escape(pat))
+        if kind == "include":
+            return [l for l in lines if rx.search(l)]
+        if kind == "exclude":
+            return [l for l in lines if not rx.search(l)]
+        if kind == "begin":
+            for i, l in enumerate(lines):
+                if rx.search(l):
+                    return lines[i:]
+            return []
+        if kind == "count":
+            return [f"Number of lines which match regexp = {sum(1 for l in lines if rx.search(l))}"]
+        if kind == "section":
+            out, keep = [], False
+            for l in lines:
+                if not l.startswith(" "):
+                    keep = bool(rx.search(l))
+                elif rx.search(l):
+                    keep = keep or True
+                if keep:
+                    out.append(l)
+            return out
+        return lines
+
+    # ---- command parsing -------------------------------------------------
+    def visible(self, node):
+        return {k: v for k, v in node.children.items() if v.priv <= self.priv}
+
+    def resolve(self, tokens, root):
+        node, i = root, 0
+        while i < len(tokens):
+            kids = self.visible(node)
+            if kids:
+                tok = tokens[i].lower()
+                cands = {k: v for k, v in kids.items() if k.startswith(tok)}
+                if tok in cands:
+                    cands = {tok: cands[tok]}
+                if len(cands) == 1:
+                    node = next(iter(cands.values()))
+                    i += 1
+                    continue
+                if len(cands) > 1:
+                    return ("ambiguous", i)
+            if node.fn and node.args != "none":
+                return ("ok", node, tokens[i:])
+            return ("invalid", i)
+        if node.fn is None or node.args == "required":
+            return ("incomplete", node)
+        return ("ok", node, [])
+
+    def split_pipe(self, line):
+        # IOS: everything after the first '|' is one filter; '|' inside it is regex alternation
+        parts = line.split("|", 1)
+        cmd = parts[0]
+        filters = []
+        for f in parts[1:]:
+            toks = f.strip().split(None, 1)
+            if not toks:
+                continue
+            kinds = [k for k in ("include", "exclude", "begin", "section", "count")
+                     if k.startswith(toks[0].lower())]
+            if len(kinds) == 1:
+                filters.append((kinds[0], toks[1] if len(toks) > 1 else ""))
+        return cmd, filters
+
+    def execute(self, line):
+        if not line.strip():
+            self.write(self.prompt())
+            return
+        self.history.append(line.strip())
+        log.info("CMD [%s] %s", self.prompt(), line.strip())
+        cmd, filters = self.split_pipe(line)
+        if self.mode != "exec":
+            self.run_config(cmd.strip())
+            return
+        self.run_exec(cmd, filters, prompt_len=len(self.prompt()))
+
+    def run_exec(self, cmd, filters=None, prompt_len=0):
+        tokens = cmd.split()
+        res = self.resolve(tokens, self.exec_tree)
+        if res[0] == "ok":
+            _, node, args = res
+            out = node.fn(args)
+            if out is SUPPRESS:
+                return
+            if out:
+                self.emit(out, filters)
+            else:
+                self.write(self.prompt())
+            return
+        self.note_unknown(cmd.strip(), res[0])
+        if res[0] == "invalid" and res[1] == 0:
+            self.write("% Unknown command or computer name, or unable to find computer address"
+                       + CRLF + self.prompt())
+        elif res[0] == "invalid":
+            pos = [m.start() for m in re.finditer(r"\S+", cmd)][res[1]]
+            self.write(" " * (prompt_len + pos) + "^" + CRLF +
+                       "% Invalid input detected at '^' marker." + CRLF + CRLF + self.prompt())
+        elif res[0] == "ambiguous":
+            self.write(f'% Ambiguous command:  "{cmd.strip()}"' + CRLF + self.prompt())
+        elif len(tokens) == 1 and res[1] is self.exec_tree.children.get("show"):
+            self.write('% Type "show ?" for a list of subcommands' + CRLF + self.prompt())
+        else:
+            self.write("% Incomplete command." + CRLF + CRLF + self.prompt())
+
+    def note_unknown(self, cmd, why):
+        self.unknown_commands[cmd] = self.unknown_commands.get(cmd, 0) + 1
+        log.warning("UNSUPPORTED (%s) command: %r  -> add it to the profile's \"commands\" "
+                    "to return custom output", why, cmd)
+
+    # ---- '?' help and Tab ----------------------------------------------
+    def _help_tree(self):
+        if self.mode == "exec":
+            return self.exec_tree
+        return Node(children={k: Node(h, fn=lambda a: None, args="optional") for k, h in (
+            ("do", "To run exec commands in config mode"),
+            ("enable", "Modify enable password parameters"),
+            ("end", "Exit from configure mode"),
+            ("exit", "Exit from configure mode"),
+            ("hostname", "Set system's network name"),
+            ("interface", "Select an interface to configure"),
+            ("line", "Configure a terminal line"),
+            ("no", "Negate a command or set its defaults"),
+            ("username", "Establish User Name Authentication"))})
+
+    def show_help(self):
+        self.write("?" + CRLF)
+        tree = self._help_tree()
+        toks = self.buf.split()
+        partial = "" if (not self.buf or self.buf.endswith(" ")) else toks.pop()
+        node = tree
+        for i, t in enumerate(toks):
+            res = self.resolve(toks[:i + 1], tree)
+            kids = self.visible(node)
+            m = [k for k in kids if k.startswith(t.lower())]
+            if t.lower() in m:
+                m = [t.lower()]
+            if len(m) != 1:
+                node = None
+                break
+            node = kids[m[0]]
+        if node is None:
+            self.write("% Unrecognized command" + CRLF)
+        else:
+            kids = {k: v for k, v in self.visible(node).items() if k.startswith(partial.lower())}
+            if partial:
+                self.write("  ".join(sorted(kids)) + CRLF + CRLF)
+            else:
+                for k in sorted(kids):
+                    self.write(f"  {k:<16} {kids[k].help}" + CRLF)
+                if node.fn and node is not tree:
+                    if node.args != "none":
+                        self.write(f"  {'WORD':<16} Argument" + CRLF)
+                    if node.args != "required":
+                        self.write("  <cr>" + CRLF)
+                self.write(CRLF)
+        self.write(self.prompt() + self.buf)
+
+    def complete(self):
+        if self.mode != "exec" or not self.buf or self.buf.endswith(" "):
+            return
+        toks = self.buf.split()
+        node = self.exec_tree
+        for t in toks[:-1]:
+            kids = self.visible(node)
+            m = [k for k in kids if k.startswith(t.lower())]
+            if t.lower() in m:
+                m = [t.lower()]
+            if len(m) != 1:
+                return
+            node = kids[m[0]]
+        last = toks[-1].lower()
+        m = [k for k in self.visible(node) if k.startswith(last)]
+        if len(m) == 1:
+            add = m[0][len(last):] + " "
+            self.buf += add
+            self.write(add)
+
+    # ---- config mode -----------------------------------------------------
+    def exit_config(self):
+        self.mode = "exec"
+        self.submode = None
+        self.last_config_change = datetime.datetime.now(timezone.utc)
+        if not self.o.no_log_messages:
+            ts = datetime.datetime.now(timezone.utc).strftime("%b %d %H:%M:%S.%f")[:-3]
+            who = self.user or "console"
+            self.write(f"*{ts}: %SYS-5-CONFIG_I: Configured from console by {who} on console"
+                       + CRLF)
+
+    def run_config(self, cmd):
+        toks = cmd.split()
+        kw = toks[0].lower()
+        if kw == "do":
+            self.run_exec(" ".join(toks[1:]))
+            return
+        if "end".startswith(kw) and len(kw) >= 2:
+            self.exit_config()
+            self.write(self.prompt())
+            return
+        if "exit".startswith(kw) and len(kw) >= 2:
+            if self.submode:
+                self.submode = None
+            else:
+                self.exit_config()
+            self.write(self.prompt())
+            return
+        if kw == "hostname" and len(toks) == 2:
+            self.hostname = toks[1]
+        elif kw == "enable" and len(toks) >= 3 and toks[1] in ("secret", "password"):
+            self.enable_secret = toks[-1]
+        elif kw == "username" and len(toks) >= 4:
+            priv = 1
+            if "privilege" in toks:
+                priv = int(toks[toks.index("privilege") + 1])
+            self.users[toks[1]] = [toks[-1], priv]
+        else:
+            first = kw
+            sub = next((v for k, v in SUBMODES.items() if k.startswith(first) and len(first) >= 3
+                        and v), None)
+            indent = " " if self.submode else ""
+            if sub and not self.submode:
+                self.extra_config.append("!")
+                indent = ""
+                self.submode = sub
+            self.extra_config.append(indent + cmd)
+        self.write(self.prompt())
+
+    # ---- exec command handlers ------------------------------------------
+    def _ctx(self):
+        up = time.time() - self.boot_time
+        restarted = datetime.datetime.fromtimestamp(self.boot_time, timezone.utc)
+        mac = self.p["mac"].replace(".", "")
+        ctx = dict(self.p)
+        ctx.update(
+            hostname=self.hostname,
+            uptime=cisco_uptime(up),
+            restarted=restarted.strftime("%H:%M:%S UTC %a %b %d %Y"),
+            version_xe=xe_version(self.p["version"]),
+            mac_colon=":".join(mac[i:i + 2] for i in range(0, 12, 2)),
+        )
+        return ctx
+
+    def cmd_show_version(self, args):
+        return VERSION_TEMPLATES[self.p["show_version_template"]].format(**self._ctx())
+
+    def cmd_show_inventory(self, args):
+        out = []
+        for name, descr, pid, vid, sn in self.p["inventory"]:
+            sn = sn.replace("{serial}", self.p["serial"])
+            out.append(f'NAME: "{name}", DESCR: "{descr}"')
+            out.append(f"PID: {pid:<18}, VID: {vid:<4}, SN: {sn}")
+            out.append("")
+        return "\n".join(out) + "\n"
+
+    def _config_text(self, startup=False):
+        major = ".".join(self.p["version"].split(".")[:2]).split("(")[0]
+        lines = ["!"]
+        if self.last_config_change and not startup:
+            lines += ["! Last configuration change at " +
+                      self.last_config_change.strftime("%H:%M:%S UTC %a %b %d %Y") +
+                      f" by {self.user or 'console'}", "!"]
+        lines += [f"version {major}", "service timestamps debug datetime msec",
+                  "service timestamps log datetime msec", "no service password-encryption",
+                  "!", f"hostname {self.hostname}", "!", "boot-start-marker",
+                  "boot-end-marker", "!"]
+        if self.enable_secret:
+            lines += ["enable secret 9 $9$sImUlAtEdHaSh$Zk3vJ0Qw1yPpLx7Qe2Rt5sUvWxYzAbCdEfGh",
+                      "!"]
+        lines += ["no aaa new-model", "!", "no ip domain lookup", "!"]
+        for u, (pw, pv) in self.users.items():
+            lines.append(f"username {u} privilege {pv} secret 9 $9$sImUlAtEd$Qa1Ws2Ed3Rf4Tg5Yh6")
+        lines.append("!")
+        for name, ip, mask, status, proto in self.p["interfaces"]:
+            lines.append(f"interface {name}")
+            if ip:
+                lines.append(f" ip address {ip} {mask}")
+            else:
+                lines.append(" no ip address")
+            if status == "administratively down":
+                lines.append(" shutdown")
+            lines.append("!")
+        if not startup:
+            lines += self.extra_config
+        lines += ["!", "line con 0"]
+        if self.o.login == "local":
+            lines.append(" login local")
+        elif self.o.login == "line":
+            lines += [f" password {self.line_password}", " login"]
+        lines += [" stopbits 1", "line vty 0 4", " login local", " transport input ssh", "!",
+                  "end"]
+        return "\n".join(lines)
+
+    def cmd_show_run(self, args):
+        body = self._config_text()
+        return (f"Building configuration...\n\nCurrent configuration : {len(body)} bytes\n"
+                + body + "\n")
+
+    def cmd_show_start(self, args):
+        body = self._config_text(startup=True)
+        return f"Using {len(body)} out of 524288 bytes\n" + body + "\n"
+
+    def cmd_show_ip_int_brief(self, args):
+        out = ["Interface              IP-Address      OK? Method Status                Protocol"]
+        for name, ip, mask, status, proto in self.p["interfaces"]:
+            method = "NVRAM" if ip else "unset"
+            out.append(f"{name:<23}{ip or 'unassigned':<16}YES {method:<6} {status:<21} {proto}")
+        return "\n".join(out) + "\n"
+
+    def cmd_show_interfaces(self, args):
+        out = []
+        base = int(self.p["mac"].replace(".", ""), 16)
+        for idx, (name, ip, mask, status, proto) in enumerate(self.p["interfaces"]):
+            if args and not name.lower().startswith(args[0].lower()):
+                continue
+            m = f"{base + idx:012x}"
+            mac = f"{m[0:4]}.{m[4:8]}.{m[8:12]}"
+            out.append(f"{name} is {status}, line protocol is {proto}")
+            hw = "EtherSVI" if name.startswith("Vlan") else "Gigabit Ethernet"
+            out.append(f"  Hardware is {hw}, address is {mac} (bia {mac})")
+            if ip:
+                out.append(f"  Internet address is {ip}/{mask_to_prefix(mask)}")
+            out.append("  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,")
+        return "\n".join(out) + "\n"
+
+    def cmd_show_clock(self, args):
+        now = datetime.datetime.now(timezone.utc)
+        return "*" + now.strftime("%H:%M:%S.") + f"{now.microsecond // 1000:03d}" + \
+            now.strftime(" UTC %a %b %d %Y") + "\n"
+
+    def cmd_show_users(self, args):
+        idle = "00:00:00"
+        return ("    Line       User       Host(s)              Idle       Location\n"
+                f"*  0 con 0     {self.user or '':<10} idle                 {idle}\n\n"
+                "  Interface    User               Mode         Idle     Peer Address\n\n")
+
+    def cmd_show_priv(self, args):
+        return f"Current privilege level is {self.priv}\n"
+
+    def cmd_show_history(self, args):
+        return "\n".join("  " + h for h in self.history[-20:]) + "\n"
+
+    def cmd_show_terminal(self, args):
+        return (f"Line 0, Location: \"\", Type: \"\"\nLength: {self.term_len} lines, "
+                f"Width: {self.term_width} columns\nBaud rate (TX/RX) is {self.o.baud}/"
+                f"{self.o.baud}, no parity, 1 stopbits, 8 databits\n")
+
+    def cmd_show_license_udi(self, args):
+        return ("SlotID   PID                    SN              UDI\n"
+                + "-" * 80 + "\n"
+                f"*        {self.p['pid']:<22} {self.p['serial']:<15} "
+                f"{self.p['pid']}:{self.p['serial']}\n")
+
+    def cmd_dir(self, args):
+        fs = "bootflash:" if self.p["os_type"] == "IOS-XE" and "isr" in \
+            self.p["show_version_template"] else "flash:"
+        return (f"Directory of {fs}/\n\n"
+                f"    2  -rw-   {self.p.get('image_size', 25820160):>10}  Mar 17 2022 03:10:00 "
+                f"+00:00  {self.p['image']}\n"
+                "    3  -rw-         3842  Nov 20 2026 14:01:12 +00:00  vlan.dat\n\n"
+                "122185728 bytes total (96364544 bytes free)\n")
+
+    def cmd_terminal_length(self, args):
+        if not args or not args[0].isdigit() or int(args[0]) > 512:
+            return "% Invalid input detected at '^' marker.\n"
+        self.term_len = int(args[0])
+        return None
+
+    def cmd_terminal_width(self, args):
+        if not args or not args[0].isdigit():
+            return "% Invalid input detected at '^' marker.\n"
+        self.term_width = int(args[0])
+        return None
+
+    def cmd_enable(self, args):
+        if self.priv >= 15:
+            return None
+        if self.enable_secret:
+            self.attempts = 0
+            self.set_state(ENABLE_PASS)
+            self.write("Password: ")
+            return SUPPRESS
+        self.priv = 15
+        return None
+
+    def cmd_disable(self, args):
+        self.priv = 1
+        return None
+
+    def cmd_exit(self, args):
+        self.end_session(banner=True)
+        return SUPPRESS
+
+    def cmd_configure(self, args):
+        self.mode = "config"
+        self.write("Enter configuration commands, one per line.  End with CNTL/Z." + CRLF)
+        return None
+
+    def cmd_write_mem(self, args):
+        return "Building configuration...\n[OK]\n"
+
+    def cmd_copy_run_start(self, args):
+        self.confirm_cb = lambda text: "Building configuration...\n[OK]\n"
+        self.set_state(CONFIRM)
+        self.write("Destination filename [startup-config]? ")
+        return SUPPRESS
+
+    def cmd_ping(self, args):
+        tgt = args[0]
+        return ("Type escape sequence to abort.\n"
+                f"Sending 5, 100-byte ICMP Echos to {tgt}, timeout is 2 seconds:\n!!!!!\n"
+                "Success rate is 100 percent (5/5), round-trip min/avg/max = 1/1/2 ms\n")
+
+    def _custom(self, text):
+        return lambda args: text.replace("{hostname}", self.hostname)
+
+    def _build_exec_tree(self):
+        show = Node("Show running system information", children={
+            "version": Node("System hardware and software status", self.cmd_show_version),
+            "inventory": Node("Show the physical inventory", self.cmd_show_inventory),
+            "running-config": Node("Current operating configuration", self.cmd_show_run, 15),
+            "startup-config": Node("Contents of startup configuration", self.cmd_show_start, 15),
+            "ip": Node("IP information", children={
+                "interface": Node("IP interface status and configuration", children={
+                    "brief": Node("Brief summary of IP status and configuration",
+                                  self.cmd_show_ip_int_brief)})}),
+            "interfaces": Node("Interface status and configuration", self.cmd_show_interfaces,
+                               args="optional"),
+            "clock": Node("Display the system clock", self.cmd_show_clock),
+            "users": Node("Display information about terminal lines", self.cmd_show_users),
+            "privilege": Node("Show current privilege level", self.cmd_show_priv),
+            "history": Node("Display the session command history", self.cmd_show_history),
+            "terminal": Node("Display terminal configuration parameters",
+                             self.cmd_show_terminal),
+            "license": Node("Show license information", children={
+                "udi": Node("Show license UDI information", self.cmd_show_license_udi)}),
+        })
+        root = Node(children={
+            "show": show,
+            "enable": Node("Turn on privileged commands", self.cmd_enable, args="optional"),
+            "disable": Node("Turn off privileged commands", self.cmd_disable, 15),
+            "exit": Node("Exit from the EXEC", self.cmd_exit),
+            "logout": Node("Exit from the EXEC", self.cmd_exit),
+            "quit": Node("Exit from the EXEC", self.cmd_exit),
+            "terminal": Node("Set terminal line parameters", children={
+                "length": Node("Set number of lines on a screen", self.cmd_terminal_length,
+                               args="required"),
+                "width": Node("Set width of the display terminal", self.cmd_terminal_width,
+                              args="required"),
+                "monitor": Node("Copy debug output to the current terminal line",
+                                lambda a: None),
+                "no": Node("Negate a command or set its defaults", children={
+                    "monitor": Node("Copy debug output to the current terminal line",
+                                    lambda a: None)}),
+            }),
+            "configure": Node("Enter configuration mode", self.cmd_configure, 15, children={
+                "terminal": Node("Configure from the terminal", self.cmd_configure, 15)}),
+            "write": Node("Write running configuration to memory, network, or terminal",
+                          self.cmd_write_mem, 15, children={
+                              "memory": Node("Write to NV memory", self.cmd_write_mem, 15)}),
+            "copy": Node("Copy from one file to another", priv=15, children={
+                "running-config": Node("Copy from current system configuration", priv=15,
+                                       children={"startup-config": Node(
+                                           "Copy to startup configuration",
+                                           self.cmd_copy_run_start, 15)})}),
+            "dir": Node("List files on a filesystem", self.cmd_dir, 15, args="optional"),
+            "ping": Node("Send echo messages", self.cmd_ping, args="required"),
+        })
+        # Profile-defined custom commands: {"show environment": "text...", ...}
+        for cmd, text in self.p.get("commands", {}).items():
+            node = root
+            toks = cmd.lower().split()
+            for t in toks[:-1]:
+                node = node.children.setdefault(t, Node(""))
+            leaf = node.children.get(toks[-1])
+            if leaf:
+                leaf.fn = self._custom(text)
+            else:
+                node.children[toks[-1]] = Node("(custom)", self._custom(text))
+        return root
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def load_profile(args):
+    base = args.profile
+    data = {}
+    if args.profile_file:
+        with open(args.profile_file) as f:
+            data = json.load(f)
+        base = data.get("base", base)
+    if base not in PROFILES:
+        sys.exit(f"Unknown profile {base!r}; choose from {', '.join(PROFILES)}")
+    p = copy.deepcopy(PROFILES[base])
+    p.update({k: v for k, v in data.items() if k != "base"})
+    if args.hostname:
+        p["hostname"] = args.hostname
+    if args.serial:
+        p["serial"] = args.serial
+    if p["show_version_template"] not in VERSION_TEMPLATES:
+        sys.exit(f"Unknown show_version_template {p['show_version_template']!r}")
+    return p
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Simulate a Cisco IOS/IOS-XE serial console.",
+                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    where = ap.add_argument_group("where to listen (one required)")
+    where.add_argument("--port", help="serial device, e.g. /dev/ttyUSB0 or COM3")
+    where.add_argument("--tcp", type=int, metavar="PORT",
+                       help="listen on a TCP port instead (for testing with telnet)")
+    where.add_argument("--bind", default="127.0.0.1", help="TCP bind address")
+
+    ser = ap.add_argument_group("serial settings")
+    ser.add_argument("--baud", type=int, default=9600)
+    ser.add_argument("--bytesize", type=int, default=8, choices=[5, 6, 7, 8])
+    ser.add_argument("--parity", default="N", choices=list("NEOMS"))
+    ser.add_argument("--stopbits", type=float, default=1, choices=[1, 1.5, 2])
+    ser.add_argument("--xonxoff", action="store_true", help="software flow control")
+    ser.add_argument("--rtscts", action="store_true", help="hardware flow control")
+    ser.add_argument("--no-dtr", action="store_true", help="leave DTR deasserted")
+    ser.add_argument("--no-rts", action="store_true", help="leave RTS deasserted")
+
+    dev = ap.add_argument_group("device")
+    dev.add_argument("--profile", default="c9300", help=f"built-in: {', '.join(PROFILES)}")
+    dev.add_argument("--profile-file", help="JSON profile (see --dump-profile)")
+    dev.add_argument("--hostname", help="override profile hostname")
+    dev.add_argument("--serial", help="override profile serial number")
+    dev.add_argument("--list-profiles", action="store_true")
+    dev.add_argument("--dump-profile", metavar="NAME", help="print a profile as JSON and exit")
+
+    auth = ap.add_argument_group("console login")
+    auth.add_argument("--login", default="local", choices=["none", "line", "local"],
+                      help="none = straight to prompt; line = Password: only; "
+                           "local = Username:/Password:")
+    auth.add_argument("--username", default="cisco")
+    auth.add_argument("--password", default="cisco")
+    auth.add_argument("--privilege", type=int, default=1, choices=[1, 15],
+                      help="privilege level of --username after login")
+    auth.add_argument("--enable-secret", default="cisco",
+                      help="enable secret ('' = enable without a password)")
+    auth.add_argument("--exec-timeout", type=float, default=0,
+                      help="minutes of inactivity before logout (0 = never)")
+
+    misc = ap.add_argument_group("misc")
+    misc.add_argument("--no-log-messages", action="store_true",
+                      help="don't print %%SYS-5-CONFIG_I style messages to the console")
+    misc.add_argument("--log-file", help="also write the activity log to this file")
+    misc.add_argument("--trace", action="store_true", help="log every byte in and out")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    if args.list_profiles:
+        for k, v in PROFILES.items():
+            print(f"{k:<10} {v['description']}  ({v['pid']}, {v['version']})")
+        return
+    if args.dump_profile:
+        p = copy.deepcopy(PROFILES[args.dump_profile])
+        p = {"base": args.dump_profile, **p}
+        print(json.dumps(p, indent=2))
+        return
+    if not args.port and not args.tcp:
+        sys.exit("Specify --port <serial device> or --tcp <port>")
+
+    handlers = [logging.StreamHandler(sys.stderr)]
+    if args.log_file:
+        handlers.append(logging.FileHandler(args.log_file))
+    logging.basicConfig(level=logging.DEBUG if args.trace else logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(message)s", handlers=handlers)
+
+    profile = load_profile(args)
+    log.info("Profile: %s %s, hostname %s, serial %s, version %s", profile["pid"],
+             profile["os_type"], profile["hostname"], profile["serial"], profile["version"])
+    log.info("Login mode: %s (user %s / priv %d), enable secret %s", args.login,
+             args.username, args.privilege, "set" if args.enable_secret else "none")
+
+    if args.tcp:
+        transport = TcpTransport(args.tcp, args.bind)
+    else:
+        transport = SerialTransport(args.port, args.baud, args.bytesize, args.parity,
+                                    args.stopbits, args.xonxoff, args.rtscts,
+                                    not args.no_dtr, not args.no_rts)
+
+    session = Session(transport, profile, args)
+    try:
+        while True:
+            data = transport.read(0.1)
+            if transport.take_new_connection() or transport.take_disconnect():
+                session.end_session(banner=False)
+            if data:
+                session.feed(data)
+            session.tick()
+            sig = transport.signal_changes()
+            if sig:
+                prev, cur = sig
+                log.info("Modem signals %s%s", " ".join(f"{k}={int(v)}" for k, v in cur.items()),
+                         "" if prev is None else "  (changed)")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if session.unknown_commands:
+            log.info("Unsupported commands seen this run:")
+            for c, n in sorted(session.unknown_commands.items(), key=lambda x: -x[1]):
+                log.info("  %3d x %s", n, c)
+
+
+if __name__ == "__main__":
+    main()
