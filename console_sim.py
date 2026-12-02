@@ -490,6 +490,9 @@ IDLE, LOGIN_USER, LOGIN_PASS, LINE_PASS, ENABLE_PASS, CLI, MORE, CONFIRM = range
 STATE_NAMES = ["IDLE", "LOGIN_USER", "LOGIN_PASS", "LINE_PASS", "ENABLE_PASS", "CLI",
                "MORE", "CONFIRM"]
 MORE_PROMPT = " --More-- "
+DEFAULT_LOGIN_BANNER = CRLF + CRLF + "User Access Verification" + CRLF + CRLF
+DEFAULT_SESSION_END_TEXT = (CRLF + "{hostname} con0 is now available" + CRLF * 6 +
+                            "Press RETURN to get started." + CRLF * 2)
 
 SUBMODES = {"interface": "config-if", "line": "config-line", "router": "config-router",
             "vlan": "config-vlan", "ip": None}
@@ -505,6 +508,8 @@ class Session:
         self.enable_secret = opts.enable_secret or ""
         self.line_password = opts.password
         self.users = {opts.username: [opts.password, opts.privilege]}
+        lp = opts.line_privilege if opts.line_privilege is not None else self.p.get("line_privilege", 1)
+        self.line_privilege = int(lp)
         self.extra_config = []
         self.last_config_change = None
         self.unknown_commands = {}
@@ -611,22 +616,26 @@ class Session:
     def start_session(self):
         self.attempts = 0
         mode = self.o.login
+        if self.p.get("connect_text"):
+            self.write(self.fill(self.p["connect_text"]))
         if mode == "none":
-            self.priv = 1
+            self.priv = self.line_privilege
             self.user = ""
             self.set_state(CLI)
             self.write(CRLF + self.prompt())
         elif mode == "line":
-            self.write(CRLF + CRLF + "User Access Verification" + CRLF + CRLF + "Password: ")
+            self.write(self.fill(self.p.get("login_banner", DEFAULT_LOGIN_BANNER))
+                       + self.fill(self.p.get("password_prompt", "Password: ")))
             self.set_state(LINE_PASS)
         else:
-            self.write(CRLF + CRLF + "User Access Verification" + CRLF + CRLF + "Username: ")
+            self.write(self.fill(self.p.get("login_banner", DEFAULT_LOGIN_BANNER))
+                       + self.fill(self.p.get("username_prompt", "Username: ")))
             self.set_state(LOGIN_USER)
 
     def on_username(self, text):
         self.pending_user = text
         log.info("Login attempt: username=%r", text)
-        self.write("Password: ")
+        self.write(self.fill(self.p.get("password_prompt", "Password: ")))
         self.set_state(LOGIN_PASS)
 
     def on_login_password(self, text):
@@ -636,15 +645,15 @@ class Session:
             self.priv = int(u[1])
             log.info("Login OK: user=%s privilege=%d", self.user, self.priv)
             self.set_state(CLI)
-            self.write(CRLF + self.prompt())
+            self.write(self.fill(self.p.get("login_success_text", "")) + CRLF + self.prompt())
             return
         self.attempts += 1
         log.info("Login FAILED for %r (attempt %d)", self.pending_user, self.attempts)
-        self.write(CRLF + "% Login invalid" + CRLF + CRLF)
+        self.write(self.fill(self.p.get("login_failed_text", CRLF + "% Login invalid" + CRLF + CRLF)))
         if self.attempts >= 3:
             self.end_session(banner=True)
         else:
-            self.write("Username: ")
+            self.write(self.fill(self.p.get("username_prompt", "Username: ")))
             self.set_state(LOGIN_USER)
 
     def on_line_password(self, text):
@@ -652,7 +661,7 @@ class Session:
             self.priv = 1
             log.info("Line password OK")
             self.set_state(CLI)
-            self.write(CRLF + self.prompt())
+            self.write(self.fill(self.p.get("login_success_text", "")) + CRLF + self.prompt())
             return
         self.attempts += 1
         log.info("Line password FAILED (attempt %d)", self.attempts)
@@ -690,8 +699,7 @@ class Session:
     def end_session(self, banner=True):
         log.info("Session ended")
         if banner:
-            self.write(CRLF + f"{self.hostname} con0 is now available" + CRLF * 6 +
-                       "Press RETURN to get started." + CRLF * 2)
+            self.write(self.fill(self.p.get("session_end_text", DEFAULT_SESSION_END_TEXT)))
         cfg_keep = (self.hostname, self.enable_secret)
         self.reset()
         self.hostname, self.enable_secret = cfg_keep
@@ -1194,8 +1202,12 @@ class Session:
                 f"Sending 5, 100-byte ICMP Echos to {tgt}, timeout is 2 seconds:\n!!!!!\n"
                 "Success rate is 100 percent (5/5), round-trip min/avg/max = 1/1/2 ms\n")
 
+    def fill(self, text):
+        """Substitute {hostname} and {serial} in profile-supplied text."""
+        return text.replace("{hostname}", self.hostname).replace("{serial}", str(self.p.get("serial", "")))
+
     def _custom(self, text):
-        return lambda args: text.replace("{hostname}", self.hostname)
+        return lambda args: self.fill(text)
 
     def _build_exec_tree(self):
         show = Node("Show running system information", children={
@@ -1263,6 +1275,79 @@ class Session:
         return root
 
 
+class VerbatimSession(Session):
+    """Replays recorded console output for any vendor.
+
+    Used when a profile sets "engine": "verbatim". There is no command tree,
+    config mode or pager: the profile supplies the prompt and a table of
+    command -> output, usually recorded from a real device. Login, the
+    session-end banner, modem-signal logging and non-ASCII byte logging work the
+    same as the Cisco engine.
+    """
+
+    def __init__(self, transport, profile, opts):
+        self.cmd_table = {}
+        for cmd, text in profile.get("commands", {}).items():
+            self.cmd_table[self.norm(cmd)] = text
+        self.logout_cmds = {self.norm(c) for c in profile.get("logout_commands",
+                                                               ["exit", "logout", "quit"])}
+        super().__init__(transport, profile, opts)
+
+    def reset(self):
+        super().reset()
+        self.term_len = 0  # recorded output is replayed without paging
+
+    @staticmethod
+    def norm(cmd):
+        return " ".join(cmd.strip().split()).lower()
+
+    def prompt(self):
+        key = "enable_prompt" if self.priv >= 15 and "enable_prompt" in self.p else "prompt"
+        return self.fill(self.p[key])
+
+    def lookup(self, line):
+        cmd = self.norm(line)
+        if cmd in self.cmd_table:
+            return self.cmd_table[cmd]
+        # "show version | no-more" -> "show version", and the reverse
+        base = self.norm(cmd.split("|", 1)[0])
+        for key, text in self.cmd_table.items():
+            if self.norm(key.split("|", 1)[0]) == base:
+                return text
+        # unique abbreviation, token by token ("sh ver" -> "show version")
+        toks = base.split()
+        hits = [text for key, text in self.cmd_table.items()
+                if len(key.split("|", 1)[0].split()) == len(toks)
+                and all(k.startswith(t) for k, t in zip(key.split("|", 1)[0].split(), toks))]
+        return hits[0] if len(hits) == 1 else None
+
+    def execute(self, line):
+        if not line.strip():
+            self.write(self.prompt())
+            return
+        self.history.append(line.strip())
+        log.info("CMD [%s] %s", self.prompt(), line.strip())
+        if self.norm(line) in self.logout_cmds:
+            self.write(CRLF)
+            self.end_session(banner=True)
+            return
+        text = self.lookup(line)
+        if text is None:
+            self.note_unknown(line.strip(), "not in profile")
+            msg = self.p.get("unknown_command_text", "% Unknown command: {command}" + CRLF)
+            self.write(self.fill(msg).replace("{command}", line.strip()) + self.prompt())
+            return
+        self.emit(self.fill(text))
+
+    def show_help(self):
+        # No command tree to describe; keep '?' as an ordinary character.
+        self.buf += "?"
+        self.write("?")
+
+    def complete(self):
+        pass
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -1274,6 +1359,16 @@ def load_profile(args):
         with open(args.profile_file) as f:
             data = json.load(f)
         base = data.get("base", base)
+    if data.get("engine") == "verbatim":
+        missing = [k for k in ("hostname", "prompt", "commands") if k not in data]
+        if missing:
+            sys.exit(f"Verbatim profile is missing: {', '.join(missing)}")
+        p = dict(data)
+        if args.hostname:
+            p["hostname"] = args.hostname
+        if args.serial:
+            p["serial"] = args.serial
+        return p
     if base not in PROFILES:
         sys.exit(f"Unknown profile {base!r}; choose from {', '.join(PROFILES)}")
     p = copy.deepcopy(PROFILES[base])
@@ -1322,6 +1417,9 @@ def parse_args(argv=None):
     auth.add_argument("--password", default="cisco")
     auth.add_argument("--privilege", type=int, default=1, choices=[1, 15],
                       help="privilege level of --username after login")
+    auth.add_argument("--line-privilege", type=int, choices=[1, 15], default=None,
+                      help="privilege level with --login none (default: the profile's "
+                           "line_privilege, else 1)")
     auth.add_argument("--enable-secret", default="cisco",
                       help="enable secret ('' = enable without a password)")
     auth.add_argument("--exec-timeout", type=float, default=0,
@@ -1357,8 +1455,10 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)-7s %(message)s", handlers=handlers)
 
     profile = load_profile(args)
-    log.info("Profile: %s %s, hostname %s, serial %s, version %s", profile["pid"],
-             profile["os_type"], profile["hostname"], profile["serial"], profile["version"])
+    log.info("Profile: %s %s, hostname %s, serial %s, version %s, engine %s",
+             profile.get("pid", "?"), profile.get("os_type", "?"), profile["hostname"],
+             profile.get("serial", "?"), profile.get("version", "?"),
+             profile.get("engine", "cisco"))
     log.info("Login mode: %s (user %s / priv %d), enable secret %s", args.login,
              args.username, args.privilege, "set" if args.enable_secret else "none")
 
@@ -1369,7 +1469,8 @@ def main(argv=None):
                                     args.stopbits, args.xonxoff, args.rtscts,
                                     not args.no_dtr, not args.no_rts)
 
-    session = Session(transport, profile, args)
+    cls = VerbatimSession if profile.get("engine") == "verbatim" else Session
+    session = cls(transport, profile, args)
     try:
         while True:
             data = transport.read(0.1)

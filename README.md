@@ -3,8 +3,9 @@
 Simulate network device serial consoles for testing console servers and
 console automation, with no device hardware.
 
-`console_sim.py` emulates a Cisco IOS / IOS-XE serial console. It is intended as a
-test target for console servers and tools that connect to a device's serial
+`console_sim.py` emulates a Cisco IOS / IOS-XE serial console, and can replay
+recorded console output for other vendors (see Recorded profiles). It is intended
+as a test target for console servers and tools that connect to a device's serial
 console.
 
 ## Features
@@ -89,6 +90,49 @@ To add output for extra commands, put them in the `commands` map:
 ```
 
 `--hostname` and `--serial` override the profile from the command line.
+Custom command output can use `{hostname}` and `{serial}` placeholders, so the
+same profile can run as several devices, or keep one identity across ports.
+
+### Console text
+
+These optional profile keys replace the built-in Cisco console text:
+
+| Key                   | Used for                                               |
+|-----------------------|--------------------------------------------------------|
+| `connect_text`        | Printed when a session starts (MOTD, banner)           |
+| `login_banner`        | Printed before the username or password prompt         |
+| `username_prompt`     | Default `Username: `                                   |
+| `password_prompt`     | Default `Password: `                                   |
+| `login_failed_text`   | Printed after a failed login                           |
+| `login_success_text`  | Printed after a successful login, before the prompt     |
+| `session_end_text`    | Printed on logout or exec-timeout                      |
+| `line_privilege`      | Privilege level with `--login none` (1 or 15)          |
+
+### Recorded (verbatim) profiles
+
+A profile with `"engine": "verbatim"` replays recorded output for any vendor,
+not only Cisco. It needs `hostname`, `prompt` and `commands`:
+
+```json
+{
+  "engine": "verbatim",
+  "hostname": "EDGE-1",
+  "serial": "ABC1234567",
+  "prompt": "admin@{hostname}> ",
+  "enable_prompt": "{hostname}# ",
+  "connect_text": "\r\n{hostname} (ttyu0)\r\n",
+  "unknown_command_text": "unknown command.\r\n",
+  "logout_commands": ["exit", "logout", "quit"],
+  "commands": {
+    "show version": "Hostname: {hostname}\nModel: example-1000\nSerial: {serial}\n"
+  }
+}
+```
+
+Commands match exactly, then with any `| ...` suffix ignored, then by unique
+abbreviation (`sh ver` matches `show version`). `enable_prompt` is optional and
+is used at privilege 15. There is no config mode or paging in this engine; login,
+the session-end text and logging work as in the Cisco engine.
 
 ## Command-line options
 
@@ -131,6 +175,7 @@ To add output for extra commands, put them in the `commands` map:
 | `--username`      | Login username                                                      | `cisco` |
 | `--password`      | Login / line password                                               | `cisco` |
 | `--privilege`     | Privilege level after login (1 or 15)                               | `1`     |
+| `--line-privilege`| Privilege level with `--login none` (1 or 15)                       | profile, else `1` |
 | `--enable-secret` | Enable secret (`''` = enable without a password)                    | `cisco` |
 | `--exec-timeout`  | Minutes of inactivity before logout (0 = never)                     | `0`     |
 
