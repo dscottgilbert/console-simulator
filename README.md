@@ -179,6 +179,14 @@ the session-end text and logging work as in the Cisco engine.
 | `--enable-secret` | Enable secret (`''` = enable without a password)                    | `cisco` |
 | `--exec-timeout`  | Minutes of inactivity before logout (0 = never)                     | `0`     |
 
+**Power and boot**
+
+| Option                    | Description                                              | Default |
+|---------------------------|----------------------------------------------------------|---------|
+| `--boot`                  | Replay the profile's `boot_text` at start                | off     |
+| `--boot-duration SECONDS` | Spread `boot_text` over this many seconds                | profile |
+| `--off-seconds SECONDS`   | How long a power cycle (`SIGUSR1`) keeps the device off  | `3`     |
+
 **Misc**
 
 | Option               | Description                                          |
@@ -209,6 +217,26 @@ Activity is logged to stderr (and optionally `--log-file`): connections, login
 attempts, state changes, every command received, ignored non-ASCII bytes, and
 modem signal changes (CTS/DSR/CD/RI) in serial mode. With `--trace`, every byte
 sent and received is logged too.
+
+## Power cycle and boot replay
+
+A profile can carry the console output a device prints while it boots:
+
+| Key               | Used for                                                          |
+|-------------------|-------------------------------------------------------------------|
+| `boot_text`       | Output from power-on to the login prompt (`{hostname}` and `{serial}` are filled in) |
+| `boot_duration`   | Seconds to spread `boot_text` over (default 0: as fast as the line allows) |
+| `boot_then_login` | `true` if the device shows its login prompt by itself after booting |
+
+- `--boot` replays `boot_text` when the simulator starts. In TCP mode it waits for the
+  first client to connect.
+- Sending `SIGUSR1` power-cycles the simulated device: DTR and RTS drop, the device is
+  silent for `--off-seconds` (default 3), then DTR and RTS rise and `boot_text` replays.
+  Use `kill -USR1 <pid>`; the PID is logged at startup. Not available on Windows.
+- `--boot-duration` overrides the profile's `boot_duration`, for example to run a
+  70-second boot in 5 seconds.
+- Input received while the device is off or booting is logged and ignored. After a
+  boot, `show version` uptime on the Cisco engine starts again from zero.
 
 ## Testing with a console server
 

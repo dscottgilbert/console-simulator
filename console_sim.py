@@ -35,8 +35,10 @@ import datetime
 from datetime import timezone
 import json
 import logging
+import os
 import re
 import select
+import signal
 import socket
 import sys
 import time
@@ -385,6 +387,14 @@ class SerialTransport:
     def take_disconnect(self):
         return False
 
+    def set_lines(self, dtr, rts):
+        """Drive DTR/RTS, e.g. low while the simulated device is powered off."""
+        try:
+            self.ser.dtr = dtr
+            self.ser.rts = rts
+        except Exception as e:
+            log.warning("Could not set DTR/RTS: %s", e)
+
     def signal_changes(self):
         try:
             cur = {"CTS": self.ser.cts, "DSR": self.ser.dsr, "CD": self.ser.cd, "RI": self.ser.ri}
@@ -478,6 +488,9 @@ class TcpTransport:
         g, self._gone = self._gone, False
         return g
 
+    def set_lines(self, dtr, rts):
+        pass  # TCP has no modem lines
+
     def signal_changes(self):
         return None
 
@@ -514,6 +527,12 @@ class Session:
         self.last_config_change = None
         self.unknown_commands = {}
         self.exec_tree = self._build_exec_tree()
+        self.powered = True
+        self.booting = False
+        self.boot_queue = []
+        self.boot_next = 0.0
+        self.boot_interval = 0.0
+        self.power_on_at = None
         self.reset()
 
     # ---- state -----------------------------------------------------------
@@ -554,6 +573,10 @@ class Session:
     def feed(self, data):
         if self.o.trace:
             log.debug("RX %r", data)
+        if not self.powered or self.booting:
+            log.info("Ignored %d byte(s) while the device is %s", len(data),
+                     "powered off" if not self.powered else "booting")
+            return
         junk = 0
         for b in data:
             self.last_activity = time.time()
@@ -704,7 +727,59 @@ class Session:
         self.reset()
         self.hostname, self.enable_secret = cfg_keep
 
+    # ---- power cycle and boot replay --------------------------------------
+    def power_cycle(self, off_seconds):
+        """Simulate removing power: drop DTR/RTS, stay silent, then boot."""
+        log.info("Power cycle: off for %.1f s", off_seconds)
+        self.booting = False
+        self.boot_queue = []
+        self.end_session(banner=False)
+        self.powered = False
+        self.t.set_lines(False, False)
+        self.power_on_at = time.time() + off_seconds
+
+    def start_boot(self):
+        """Power on: raise DTR/RTS and replay the profile's boot_text."""
+        self.powered = True
+        self.power_on_at = None
+        self.t.set_lines(not self.o.no_dtr, not self.o.no_rts)
+        self.end_session(banner=False)
+        self.boot_time = time.time()
+        text = self.fill(self.p.get("boot_text", ""))
+        if not text:
+            log.info("Power on (profile has no boot_text)")
+            self._boot_done()
+            return
+        self.boot_queue = text.replace("\r\n", "\n").split("\n")
+        duration = self.o.boot_duration
+        if duration is None:
+            duration = float(self.p.get("boot_duration", 0))
+        self.boot_interval = duration / max(1, len(self.boot_queue))
+        self.boot_next = time.time()
+        self.booting = True
+        log.info("Booting: %d lines over %.1f s", len(self.boot_queue), duration)
+
+    def _boot_done(self):
+        self.booting = False
+        log.info("Boot complete")
+        if self.p.get("boot_then_login"):
+            self.start_session()
+
+    def _boot_tick(self):
+        now = time.time()
+        if not self.powered and self.power_on_at and now >= self.power_on_at:
+            self.start_boot()
+        if not self.booting:
+            return
+        while self.boot_queue and now >= self.boot_next:
+            line = self.boot_queue.pop(0)
+            self.write(line + (CRLF if self.boot_queue else ""))
+            self.boot_next += self.boot_interval
+        if not self.boot_queue:
+            self._boot_done()
+
     def tick(self):
+        self._boot_tick()
         if self.o.exec_timeout and self.state != IDLE:
             if time.time() - self.last_activity > self.o.exec_timeout * 60:
                 log.info("exec-timeout expired")
@@ -1425,6 +1500,15 @@ def parse_args(argv=None):
     auth.add_argument("--exec-timeout", type=float, default=0,
                       help="minutes of inactivity before logout (0 = never)")
 
+    power = ap.add_argument_group("power and boot")
+    power.add_argument("--boot", action="store_true",
+                       help="replay the profile's boot_text when the simulator starts")
+    power.add_argument("--boot-duration", type=float, default=None, metavar="SECONDS",
+                       help="spread boot_text over this many seconds (default: the "
+                            "profile's boot_duration, else as fast as the line allows)")
+    power.add_argument("--off-seconds", type=float, default=3.0,
+                       help="how long a power cycle (SIGUSR1) keeps the device off")
+
     misc = ap.add_argument_group("misc")
     misc.add_argument("--no-log-messages", action="store_true",
                       help="don't print %%SYS-5-CONFIG_I style messages to the console")
@@ -1471,13 +1555,30 @@ def main(argv=None):
 
     cls = VerbatimSession if profile.get("engine") == "verbatim" else Session
     session = cls(transport, profile, args)
+
+    power_cycle_requested = []
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: power_cycle_requested.append(True))
+        log.info("Send SIGUSR1 to power-cycle the device (kill -USR1 %d)", os.getpid())
+    # On serial the device boots at once; on TCP it waits for the first client.
+    boot_pending = bool(args.boot)
+    if boot_pending and not args.tcp:
+        session.start_boot()
+        boot_pending = False
     try:
         while True:
             data = transport.read(0.1)
-            if transport.take_new_connection() or transport.take_disconnect():
+            new_conn = transport.take_new_connection()
+            if new_conn or transport.take_disconnect():
                 session.end_session(banner=False)
+            if new_conn and boot_pending:
+                boot_pending = False
+                session.start_boot()
             if data:
                 session.feed(data)
+            if power_cycle_requested:
+                power_cycle_requested.clear()
+                session.power_cycle(args.off_seconds)
             session.tick()
             sig = transport.signal_changes()
             if sig:
