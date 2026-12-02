@@ -2,8 +2,7 @@
 """
 cisco_console_sim.py - Simulate a Cisco IOS / IOS-XE serial console.
 
-Intended as a test target for console servers (e.g. Lantronix SLC 9000) that
-auto-detect baud rate, fingerprint the attached device, log in, and query it.
+Intended as a test target for console servers and tools that connect to a device's serial console.
 
 Features
   * Runs on a real serial port (pyserial) or a TCP port (for testing with telnet/nc)

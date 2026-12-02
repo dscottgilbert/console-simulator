@@ -1,10 +1,11 @@
 # console-simulator
 
-Simulate device serial consoles to test SLC9000 Discovery feature
+Simulate network device serial consoles for testing console servers and
+console automation, with no device hardware.
 
 `console_sim.py` emulates a Cisco IOS / IOS-XE serial console. It is intended as a
-test target for console servers (such as the Lantronix SLC 9000) that auto-detect
-baud rate, fingerprint the attached device, log in, and query it.
+test target for console servers and tools that connect to a device's serial
+console.
 
 ## Features
 
@@ -164,12 +165,14 @@ attempts, state changes, every command received, ignored non-ASCII bytes, and
 modem signal changes (CTS/DSR/CD/RI) in serial mode. With `--trace`, every byte
 sent and received is logged too.
 
-## Testing SLC9000 Discovery
+## Testing with a console server
 
-1. Cable the simulator's serial adapter to a port on the SLC.
-2. Start the simulator with the baud rate and login settings you want to test, e.g.
+1. Cable the simulator's serial adapter to a console server port.
+2. Start the simulator with the baud rate, login settings and profile you want, e.g.
    `python3 console_sim.py --port /dev/ttyUSB0 --baud 115200 --profile isr4331`.
-3. Run Discovery on that port from the SLC.
-4. Watch the simulator's log. Non-ASCII bytes indicate the SLC probing at a
-   different baud rate; login attempts and commands show the SLC fingerprinting
-   the device.
+3. Use the console server to connect to that port, or run its automation against it.
+4. Watch the simulator's log for the commands and login attempts it receives.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
