@@ -140,8 +140,8 @@ the session-end text and logging work as in the Cisco engine.
 
 | Option        | Description                                  | Default     |
 |---------------|----------------------------------------------|-------------|
-| `--port DEV`  | Serial device, e.g. `/dev/ttyUSB0` or `COM3` |             |
-| `--tcp PORT`  | Listen on a TCP port instead                 |             |
+| `--port DEV`  | Serial device, e.g. `/dev/ttyUSB0` or `COM3`; repeat for move mode |             |
+| `--tcp PORT`  | Listen on a TCP port instead; repeat for move mode |             |
 | `--bind ADDR` | TCP bind address                             | `127.0.0.1` |
 
 **Serial settings**
@@ -186,6 +186,17 @@ the session-end text and logging work as in the Cisco engine.
 | `--boot`                  | Replay the profile's `boot_text` at start                | off     |
 | `--boot-duration SECONDS` | Spread `boot_text` over this many seconds                | profile |
 | `--off-seconds SECONDS`   | How long a power cycle (`SIGUSR1`) keeps the device off  | `3`     |
+
+**Move mode and control API**
+
+| Option                  | Description                                                  | Default     |
+|-------------------------|--------------------------------------------------------------|-------------|
+| `--active INDEX`        | Port the device starts cabled to                             | `0`         |
+| `--start-unplugged`     | Start cabled to no port                                      | off         |
+| `--move-gap SECONDS`    | Default time a move leaves the device unplugged              | `2`         |
+| `--api PORT`            | Serve the HTTP control API on this port                      | off         |
+| `--api-bind ADDRESS`    | API bind address (non-loopback needs a token)                | `127.0.0.1` |
+| `--api-token TOKEN`     | Bearer token for the API (or `CONSOLE_SIM_API_TOKEN`)        | none        |
 
 **Misc**
 
@@ -237,6 +248,42 @@ A profile can carry the console output a device prints while it boots:
   70-second boot in 5 seconds.
 - Input received while the device is off or booting is logged and ignored. After a
   boot, `show version` uptime on the Cisco engine starts again from zero.
+
+## Move mode and control API
+
+Give `--port` (or `--tcp`) more than once to run one device across several console
+ports. The device is cabled to one port at a time; the others behave like an
+unplugged cable (DTR and RTS low, nothing in or out). Ports are numbered in the
+order given, serial ports first, then TCP.
+
+```
+# One switch that can be moved between two console server ports
+python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 \
+    --profile-file my_switch.json --api 8765
+```
+
+- `--active N` picks the starting port (default 0); `--start-unplugged` starts on none.
+- `--api PORT` serves an HTTP control API, on 127.0.0.1 by default. Binding it to any
+  other address (`--api-bind`) requires `--api-token` or `CONSOLE_SIM_API_TOKEN`;
+  clients then send `Authorization: Bearer <token>`.
+
+| Request | Body (JSON, all optional) | Effect |
+|---|---|---|
+| `GET /status` | | Device identity, the port it's cabled to, power and boot state, per-port state |
+| `POST /unplug` | | Pull the cable from the current port |
+| `POST /plug` | `{"port": 1}` | Cable the device to a port (index or name, such as `/dev/ttyUSB1` or `tcp:2401`) |
+| `POST /move` | `{"port": 1, "gap": 2}` | Unplug, wait `gap` seconds (default `--move-gap`, 2), plug into the port |
+| `POST /power-cycle` | `{"off_seconds": 3}` | Power off, then boot (see Power cycle and boot replay) |
+| `POST /lines` | `{"port": 0, "dtr": false, "rts": false}` | Set DTR and RTS on a port without changing anything else |
+
+Each request returns the status after the action. POST requests must send
+`Content-Type: application/json`. Requests carrying a browser `Origin` header are
+refused, and a loopback-bound API only answers to a loopback `Host` name, so a web
+page can't drive the API.
+
+```
+curl -s -X POST localhost:8765/move -H 'Content-Type: application/json' -d '{"port": 1}'
+```
 
 ## Testing with a console server
 
