@@ -35,9 +35,16 @@ import datetime
 from datetime import timezone
 import json
 import logging
+import os
 import re
 import select
+import signal
+import queue
+import threading
 import socket
+import hmac
+import ipaddress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import time
 
@@ -385,6 +392,14 @@ class SerialTransport:
     def take_disconnect(self):
         return False
 
+    def set_lines(self, dtr, rts):
+        """Drive DTR/RTS, e.g. low while the simulated device is powered off."""
+        try:
+            self.ser.dtr = dtr
+            self.ser.rts = rts
+        except Exception as e:
+            log.warning("Could not set DTR/RTS: %s", e)
+
     def signal_changes(self):
         try:
             cur = {"CTS": self.ser.cts, "DSR": self.ser.dsr, "CD": self.ser.cd, "RI": self.ser.ri}
@@ -478,6 +493,9 @@ class TcpTransport:
         g, self._gone = self._gone, False
         return g
 
+    def set_lines(self, dtr, rts):
+        pass  # TCP has no modem lines
+
     def signal_changes(self):
         return None
 
@@ -514,6 +532,13 @@ class Session:
         self.last_config_change = None
         self.unknown_commands = {}
         self.exec_tree = self._build_exec_tree()
+        self.powered = True
+        self.plugged = True
+        self.booting = False
+        self.boot_queue = []
+        self.boot_next = 0.0
+        self.boot_interval = 0.0
+        self.power_on_at = None
         self.reset()
 
     # ---- state -----------------------------------------------------------
@@ -541,6 +566,8 @@ class Session:
         return f"{self.hostname}({self.submode or 'config'})#"
 
     def write(self, s):
+        if not self.plugged:
+            return  # cable pulled: nothing reaches the console server
         if self.o.trace:
             log.debug("TX %r", s)
         self.t.write(s.encode("latin-1", "replace"))
@@ -554,6 +581,12 @@ class Session:
     def feed(self, data):
         if self.o.trace:
             log.debug("RX %r", data)
+        if not self.plugged:
+            return  # cable pulled: nothing reaches the device
+        if not self.powered or self.booting:
+            log.info("Ignored %d byte(s) while the device is %s", len(data),
+                     "powered off" if not self.powered else "booting")
+            return
         junk = 0
         for b in data:
             self.last_activity = time.time()
@@ -704,7 +737,74 @@ class Session:
         self.reset()
         self.hostname, self.enable_secret = cfg_keep
 
+    # ---- power cycle and boot replay --------------------------------------
+    def power_cycle(self, off_seconds):
+        """Simulate removing power: drop DTR/RTS, stay silent, then boot."""
+        log.debug("Power cycle: off for %.1f s", off_seconds)
+        self.booting = False
+        self.boot_queue = []
+        self.end_session(banner=False)
+        self.powered = False
+        self.t.set_lines(False, False)
+        self.power_on_at = time.time() + off_seconds
+
+    def start_boot(self):
+        """Power on: raise DTR/RTS and replay the profile's boot_text."""
+        self.powered = True
+        self.power_on_at = None
+        if self.plugged:
+            self.t.set_lines(not self.o.no_dtr, not self.o.no_rts)
+        self.end_session(banner=False)
+        self.boot_time = time.time()
+        text = self.fill(self.p.get("boot_text", ""))
+        if not text:
+            log.info("Power on (profile has no boot_text)")
+            self._boot_done()
+            return
+        self.boot_queue = text.replace("\r\n", "\n").split("\n")
+        duration = self.o.boot_duration
+        if duration is None:
+            duration = float(self.p.get("boot_duration", 0))
+        self.boot_interval = duration / max(1, len(self.boot_queue))
+        self.boot_next = time.time()
+        self.booting = True
+        log.info("Booting: %d lines over %.1f s", len(self.boot_queue), duration)
+
+    def unplug(self):
+        """Pull the console cable: DTR/RTS low, nothing in or out."""
+        self.end_session(banner=False)
+        self.t.set_lines(False, False)
+        self.plugged = False
+
+    def plug(self):
+        """Reconnect the cable to a running device: DTR/RTS high, silent until
+        the console server sends something (a powered-off device stays low)."""
+        self.plugged = True
+        self.end_session(banner=False)
+        if self.powered:
+            self.t.set_lines(not self.o.no_dtr, not self.o.no_rts)
+
+    def _boot_done(self):
+        self.booting = False
+        log.info("Boot complete")
+        if self.p.get("boot_then_login"):
+            self.start_session()
+
+    def _boot_tick(self):
+        now = time.time()
+        if not self.powered and self.power_on_at and now >= self.power_on_at:
+            self.start_boot()
+        if not self.booting:
+            return
+        while self.boot_queue and now >= self.boot_next:
+            line = self.boot_queue.pop(0)
+            self.write(line + (CRLF if self.boot_queue else ""))
+            self.boot_next += self.boot_interval
+        if not self.boot_queue:
+            self._boot_done()
+
     def tick(self):
+        self._boot_tick()
         if self.o.exec_timeout and self.state != IDLE:
             if time.time() - self.last_activity > self.o.exec_timeout * 60:
                 log.info("exec-timeout expired")
@@ -1349,6 +1449,233 @@ class VerbatimSession(Session):
 
 
 # --------------------------------------------------------------------------
+# One device identity across one or more console ports, and its control API
+# --------------------------------------------------------------------------
+class Device:
+    """Holds a session per console port. One port is "plugged" (cabled to the
+    device) at a time, so the same device can be moved between ports."""
+
+    def __init__(self, sessions, names, args):
+        self.sessions = sessions
+        self.names = names
+        self.args = args
+        self.pending_plug = None  # (time, index) during a move
+        self.lock = threading.Lock()
+        active = args.active
+        if active is not None and not 0 <= active < len(sessions):
+            sys.exit(f"--active must be between 0 and {len(sessions) - 1}")
+        for i, sess in enumerate(sessions):
+            if i != active:
+                sess.unplug()
+        self.active = active
+        log.info("Ports: %s; device cabled to %s", ", ".join(
+            f"[{i}] {n}" for i, n in enumerate(names)),
+            names[active] if active is not None else "no port")
+
+    def index(self, port):
+        if port is None:
+            return self.active
+        if isinstance(port, int) or (isinstance(port, str) and port.isdigit()):
+            i = int(port)
+            if 0 <= i < len(self.sessions):
+                return i
+        if port in self.names:
+            return self.names.index(port)
+        raise ValueError(f"unknown port {port!r}; use an index 0-{len(self.sessions) - 1} "
+                         f"or one of {self.names}")
+
+    def unplug(self):
+        if self.active is not None:
+            log.info("Unplug from %s", self.names[self.active])
+            self.sessions[self.active].unplug()
+        self.active = None
+        self.pending_plug = None
+
+    def plug(self, port):
+        i = self.index(port)
+        if i is None:
+            raise ValueError("no port given and the device isn't cabled to one")
+        if self.active is not None and self.active != i:
+            self.unplug()
+        log.info("Plug into %s", self.names[i])
+        self.sessions[i].plug()
+        self.active = i
+        self.pending_plug = None
+
+    def move(self, port, gap):
+        i = self.index(port)
+        if i is None:
+            raise ValueError("move needs a target port")
+        src = self.names[self.active] if self.active is not None else "no port"
+        log.info("Move %s -> %s (%.1f s unplugged)", src, self.names[i], gap)
+        self.unplug()
+        self.pending_plug = (time.time() + gap, i)
+
+    def set_lines(self, port, dtr, rts):
+        i = self.index(port)
+        if i is None:
+            raise ValueError("no port given and the device isn't cabled to one")
+        log.info("Set lines on %s: DTR=%d RTS=%d", self.names[i], dtr, rts)
+        self.sessions[i].t.set_lines(dtr, rts)
+
+    def power_cycle(self, off_seconds):
+        log.info("Power cycle: off for %.1f s", off_seconds)
+        for sess in self.sessions:
+            sess.power_cycle(off_seconds)
+        for i, sess in enumerate(self.sessions):
+            if i != self.active:
+                sess.plugged = False
+
+    def tick(self):
+        if self.pending_plug and time.time() >= self.pending_plug[0]:
+            self.plug(self.pending_plug[1])
+
+    def status(self):
+        live = self.sessions[self.active] if self.active is not None else self.sessions[0]
+        return {
+            "hostname": live.hostname,
+            "serial": live.p.get("serial"),
+            "pid": live.p.get("pid"),
+            "engine": live.p.get("engine", "cisco"),
+            "cabled_to": self.names[self.active] if self.active is not None else None,
+            "moving_to": self.names[self.pending_plug[1]] if self.pending_plug else None,
+            "powered": live.powered,
+            "booting": live.booting,
+            "ports": [{"index": i, "name": n, "plugged": s.plugged,
+                       "session": STATE_NAMES[s.state]}
+                      for i, (n, s) in enumerate(zip(self.names, self.sessions))],
+        }
+
+    def apply(self, action, params):
+        if action == "unplug":
+            self.unplug()
+        elif action == "plug":
+            self.plug(params.get("port"))
+        elif action == "move":
+            self.move(params.get("port"), float(params.get("gap", self.args.move_gap)))
+        elif action == "power-cycle":
+            self.power_cycle(float(params.get("off_seconds", self.args.off_seconds)))
+        elif action == "lines":
+            self.set_lines(params.get("port"), bool(params.get("dtr", True)),
+                           bool(params.get("rts", True)))
+        else:
+            raise ValueError(f"unknown action {action!r}")
+
+
+class ControlAPI:
+    """Small HTTP API. Handlers queue actions; the main loop applies them, so all
+    device state changes happen on one thread."""
+
+    ACTIONS = ("unplug", "plug", "move", "power-cycle", "lines")
+
+    def __init__(self, device, bind, port, token):
+        self.device = device
+        self.token = token
+        self.loopback_only = is_loopback(bind)
+        self.actions = queue.Queue()
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                log.debug("API %s", fmt % a)
+
+            def _send(self, code, body):
+                data = json.dumps(body, indent=2).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _authorized(self):
+                # Browsers send Origin on cross-site requests; API clients (curl,
+                # scripts, the portal agent) don't. Refusing it blocks CSRF.
+                if self.headers.get("Origin"):
+                    self._send(403, {"error": "browser requests are not accepted"})
+                    return False
+                # Against DNS rebinding: a loopback-bound API only answers to a
+                # loopback Host name.
+                if api.loopback_only:
+                    host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+                    if not is_loopback(host):
+                        self._send(403, {"error": f"Host {host!r} is not a loopback name"})
+                        return False
+                if not api.token:
+                    return True
+                if hmac.compare_digest(self.headers.get("Authorization", ""),
+                                       f"Bearer {api.token}"):
+                    return True
+                self._send(401, {"error": "missing or wrong bearer token"})
+                return False
+
+            def do_GET(self):
+                if not self._authorized():
+                    return
+                if self.path.rstrip("/") in ("", "/status"):
+                    with api.device.lock:
+                        self._send(200, api.device.status())
+                else:
+                    self._send(404, {"error": "use GET /status or POST /<action>",
+                                     "actions": list(ControlAPI.ACTIONS)})
+
+            def do_POST(self):
+                if not self._authorized():
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+                if ctype != "application/json":
+                    self._send(415, {"error": "send Content-Type: application/json"})
+                    return
+                action = self.path.strip("/")
+                if action not in ControlAPI.ACTIONS:
+                    self._send(404, {"error": f"unknown action {action!r}",
+                                     "actions": list(ControlAPI.ACTIONS)})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    params = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    if not isinstance(params, dict):
+                        raise ValueError("body must be a JSON object")
+                except (ValueError, json.JSONDecodeError) as e:
+                    self._send(400, {"error": f"bad JSON body: {e}"})
+                    return
+                done = threading.Event()
+                result = {}
+                api.actions.put((action, params, done, result))
+                if not done.wait(5):
+                    self._send(504, {"error": "action not applied within 5 s"})
+                elif "error" in result:
+                    self._send(400, result)
+                else:
+                    self._send(200, result["status"])
+
+        self.server = ThreadingHTTPServer((bind, port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        log.info("Control API on http://%s:%d (%s)", bind, port,
+                 "bearer token required" if token else "no token")
+
+    def drain(self):
+        while True:
+            try:
+                action, params, done, result = self.actions.get_nowait()
+            except queue.Empty:
+                return
+            with self.device.lock:
+                try:
+                    self.device.apply(action, params)
+                    result["status"] = self.device.status()
+                except (ValueError, TypeError) as e:
+                    result["error"] = str(e)
+            done.set()
+
+
+def is_loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -1386,8 +1713,9 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Simulate a Cisco IOS/IOS-XE serial console.",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     where = ap.add_argument_group("where to listen (one required)")
-    where.add_argument("--port", help="serial device, e.g. /dev/ttyUSB0 or COM3")
-    where.add_argument("--tcp", type=int, metavar="PORT",
+    where.add_argument("--port", action="append", default=[],
+                       help="serial device, e.g. /dev/ttyUSB0 or COM3; repeat for move mode")
+    where.add_argument("--tcp", type=int, metavar="PORT", action="append", default=[],
                        help="listen on a TCP port instead (for testing with telnet)")
     where.add_argument("--bind", default="127.0.0.1", help="TCP bind address")
 
@@ -1424,6 +1752,30 @@ def parse_args(argv=None):
                       help="enable secret ('' = enable without a password)")
     auth.add_argument("--exec-timeout", type=float, default=0,
                       help="minutes of inactivity before logout (0 = never)")
+
+    power = ap.add_argument_group("power and boot")
+    power.add_argument("--boot", action="store_true",
+                       help="replay the profile's boot_text when the simulator starts")
+    power.add_argument("--boot-duration", type=float, default=None, metavar="SECONDS",
+                       help="spread boot_text over this many seconds (default: the "
+                            "profile's boot_duration, else as fast as the line allows)")
+    power.add_argument("--off-seconds", type=float, default=3.0,
+                       help="how long a power cycle (SIGUSR1) keeps the device off")
+
+    move = ap.add_argument_group("move mode and control API")
+    move.add_argument("--active", type=int, default=0, metavar="INDEX",
+                      help="port the device starts cabled to (ports are numbered in the "
+                           "order given, serial first, then TCP)")
+    move.add_argument("--start-unplugged", action="store_true",
+                      help="start with the device cabled to no port")
+    move.add_argument("--move-gap", type=float, default=2.0, metavar="SECONDS",
+                      help="default time a move leaves the device unplugged")
+    move.add_argument("--api", type=int, metavar="PORT",
+                      help="serve the HTTP control API on this port")
+    move.add_argument("--api-bind", default="127.0.0.1",
+                      help="control API bind address; anything but loopback needs a token")
+    move.add_argument("--api-token", default=os.environ.get("CONSOLE_SIM_API_TOKEN"),
+                      help="bearer token for the control API (or CONSOLE_SIM_API_TOKEN)")
 
     misc = ap.add_argument_group("misc")
     misc.add_argument("--no-log-messages", action="store_true",
@@ -1462,34 +1814,75 @@ def main(argv=None):
     log.info("Login mode: %s (user %s / priv %d), enable secret %s", args.login,
              args.username, args.privilege, "set" if args.enable_secret else "none")
 
-    if args.tcp:
-        transport = TcpTransport(args.tcp, args.bind)
-    else:
-        transport = SerialTransport(args.port, args.baud, args.bytesize, args.parity,
-                                    args.stopbits, args.xonxoff, args.rtscts,
-                                    not args.no_dtr, not args.no_rts)
+    if args.api and not args.api_token and not is_loopback(args.api_bind):
+        sys.exit("--api-bind other than loopback needs --api-token (or CONSOLE_SIM_API_TOKEN)")
+
+    transports, names = [], []
+    for dev in args.port:
+        transports.append(SerialTransport(dev, args.baud, args.bytesize, args.parity,
+                                          args.stopbits, args.xonxoff, args.rtscts,
+                                          not args.no_dtr, not args.no_rts))
+        names.append(dev)
+    for tcp_port in args.tcp:
+        transports.append(TcpTransport(tcp_port, args.bind))
+        names.append(f"tcp:{tcp_port}")
 
     cls = VerbatimSession if profile.get("engine") == "verbatim" else Session
-    session = cls(transport, profile, args)
+    sessions = [cls(t, profile, args) for t in transports]
+    if args.start_unplugged:
+        args.active = None
+    device = Device(sessions, names, args)
+    api = ControlAPI(device, args.api_bind, args.api, args.api_token) if args.api else None
+
+    power_cycle_requested = []
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: power_cycle_requested.append(True))
+        log.info("Send SIGUSR1 to power-cycle the device (kill -USR1 %d)", os.getpid())
+    # A serial device boots at once; on TCP, boot waits for the first client on
+    # the cabled port so its output isn't lost.
+    boot_pending = bool(args.boot)
+    if boot_pending and (device.active is None or not names[device.active].startswith("tcp:")):
+        device.power_cycle(0)
+        boot_pending = False
+    slice_s = 0.1 / len(transports)
     try:
         while True:
-            data = transport.read(0.1)
-            if transport.take_new_connection() or transport.take_disconnect():
-                session.end_session(banner=False)
-            if data:
-                session.feed(data)
-            session.tick()
-            sig = transport.signal_changes()
-            if sig:
-                prev, cur = sig
-                log.info("Modem signals %s%s", " ".join(f"{k}={int(v)}" for k, v in cur.items()),
-                         "" if prev is None else "  (changed)")
+            for i, (transport, session) in enumerate(zip(transports, sessions)):
+                data = transport.read(slice_s)
+                new_conn = transport.take_new_connection()
+                if new_conn or transport.take_disconnect():
+                    session.end_session(banner=False)
+                if new_conn and boot_pending and i == device.active:
+                    boot_pending = False
+                    device.power_cycle(0)
+                if data:
+                    session.feed(data)
+                sig = transport.signal_changes()
+                if sig:
+                    prev, cur = sig
+                    log.info("[%s] Modem signals %s%s", names[i],
+                             " ".join(f"{k}={int(v)}" for k, v in cur.items()),
+                             "" if prev is None else "  (changed)")
+            if power_cycle_requested:
+                power_cycle_requested.clear()
+                with device.lock:
+                    device.power_cycle(args.off_seconds)
+            if api:
+                api.drain()
+            with device.lock:
+                device.tick()
+                for session in sessions:
+                    session.tick()
     except KeyboardInterrupt:
         pass
     finally:
-        if session.unknown_commands:
+        unknown = {}
+        for session in sessions:
+            for c, n in session.unknown_commands.items():
+                unknown[c] = unknown.get(c, 0) + n
+        if unknown:
             log.info("Unsupported commands seen this run:")
-            for c, n in sorted(session.unknown_commands.items(), key=lambda x: -x[1]):
+            for c, n in sorted(unknown.items(), key=lambda x: -x[1]):
                 log.info("  %3d x %s", n, c)
 
 
