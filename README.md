@@ -27,6 +27,14 @@ console.
   non-ASCII bytes (the console server probing at a different baud rate) and, on
   serial, changes in the modem control lines
 - Prints a summary of unsupported commands when it exits
+- Recorded (verbatim) profiles replay captured console output for other vendors
+- Boot replay and power cycles, with DTR and RTS dropped while the device is off
+- Move mode: one simulated device moved between several console ports
+- An HTTP control API, so scripts and demos can unplug, plug, move and
+  power-cycle the device without anyone at the rack
+
+New to the tool? The [User Guide](docs/user-guide.md) walks through setup,
+cabling, profiles and scripted demos step by step.
 
 ## Requirements
 
@@ -49,6 +57,10 @@ python3 console_sim.py --port COM3 --baud 115200 --login none
 # TCP mode, no hardware needed
 python3 console_sim.py --tcp 2323
 telnet localhost 2323
+
+# One device across two console ports, driven by the control API
+python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 --api 8765
+curl -s -X POST localhost:8765/move -H 'Content-Type: application/json' -d '{"port": 1}'
 ```
 
 Press Return once connected to start the session. The default credentials are
@@ -106,7 +118,9 @@ These optional profile keys replace the built-in Cisco console text:
 | `login_failed_text`   | Printed after a failed login                           |
 | `login_success_text`  | Printed after a successful login, before the prompt     |
 | `session_end_text`    | Printed on logout or exec-timeout                      |
-| `line_privilege`      | Privilege level with `--login none` (1 or 15)          |
+
+`line_privilege` sets the privilege level for `--login none` (1 or 15). The
+`--line-privilege` option overrides it.
 
 ### Recorded (verbatim) profiles
 
@@ -129,10 +143,25 @@ not only Cisco. It needs `hostname`, `prompt` and `commands`:
 }
 ```
 
+| Key                    | Used for                                                    | Default |
+|------------------------|-------------------------------------------------------------|---------|
+| `hostname`             | Device name, also `{hostname}` in text (required)           |         |
+| `prompt`               | CLI prompt (required)                                       |         |
+| `commands`             | Map of command to recorded output (required)                |         |
+| `serial`               | Serial number, also `{serial}` in text                      |         |
+| `enable_prompt`        | Prompt at privilege 15                                      | `prompt` |
+| `unknown_command_text` | Reply to a command not in `commands`; `{command}` is the command typed | `% Unknown command: {command}` |
+| `logout_commands`      | Commands that end the session                               | `exit`, `logout`, `quit` |
+
+The console text keys above, and the boot keys under Power cycle and boot replay,
+work here too.
+
 Commands match exactly, then with any `| ...` suffix ignored, then by unique
-abbreviation (`sh ver` matches `show version`). `enable_prompt` is optional and
-is used at privilege 15. There is no config mode or paging in this engine; login,
-the session-end text and logging work as in the Cisco engine.
+abbreviation (`sh ver` matches `show version`). There is no config mode, paging,
+`?` help or Tab completion in this engine, and no `enable` command: a session runs
+at privilege 15 only through `--privilege 15` (with `--login local`) or
+`--line-privilege 15` (with `--login none`). Login, the session-end text and
+logging work as in the Cisco engine.
 
 ## Command-line options
 
@@ -248,6 +277,10 @@ A profile can carry the console output a device prints while it boots:
   70-second boot in 5 seconds.
 - Input received while the device is off or booting is logged and ignored. After a
   boot, `show version` uptime on the Cisco engine starts again from zero.
+- The built-in profiles have no `boot_text`. Add one to a profile file (see Custom
+  profiles); without it, a power cycle drops DTR and RTS for `--off-seconds` and the
+  device comes back silent, waiting for Return.
+- On Windows, power-cycle through the control API (`POST /power-cycle`) instead.
 
 ## Move mode and control API
 
@@ -263,6 +296,11 @@ python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 \
 ```
 
 - `--active N` picks the starting port (default 0); `--start-unplugged` starts on none.
+- The device's config changes and uptime move with it. Only the port it's cabled to
+  shows the login prompt after a boot.
+- On a TCP port an unplug can't drop a line, so the client stays connected: the
+  device just goes silent and ignores input until it's plugged back in. Each TCP port
+  takes one client at a time.
 - `--api PORT` serves an HTTP control API, on 127.0.0.1 by default. Binding it to any
   other address (`--api-bind`) requires `--api-token` or `CONSOLE_SIM_API_TOKEN`;
   clients then send `Authorization: Bearer <token>`.
@@ -276,7 +314,15 @@ python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 \
 | `POST /power-cycle` | `{"off_seconds": 3}` | Power off, then boot (see Power cycle and boot replay) |
 | `POST /lines` | `{"port": 0, "dtr": false, "rts": false}` | Set DTR and RTS on a port without changing anything else |
 
-Each request returns the status after the action. POST requests must send
+Each request returns the status after the action. A power cycle or move takes effect
+over the next few seconds, so poll `GET /status` to see it finish. A `/lines` change
+lasts until the next unplug, plug or power cycle sets the lines again.
+
+Errors come back as JSON with an `error` field: 400 (bad body or unknown port),
+401 (missing or wrong token), 403 (browser or non-loopback request), 404 (unknown
+path), 415 (not `application/json`) and 504 (not applied within 5 seconds).
+
+POST requests must send
 `Content-Type: application/json`. Requests carrying a browser `Origin` header are
 refused, and a loopback-bound API only answers to a loopback `Host` name, so a web
 page can't drive the API.
@@ -292,6 +338,15 @@ curl -s -X POST localhost:8765/move -H 'Content-Type: application/json' -d '{"po
    `python3 console_sim.py --port /dev/ttyUSB0 --baud 115200 --profile isr4331`.
 3. Use the console server to connect to that port, or run its automation against it.
 4. Watch the simulator's log for the commands and login attempts it receives.
+
+Unplug, move and power-cycle events are only visible to the console server if the
+adapter and cable carry DTR to the console server port's DSR (or DCD) pin. Many
+USB-to-RJ45 console cables wire only TX, RX and ground. To check, start with
+`--api`, send `POST /lines` with `{"dtr": false}`, and see whether the console server
+notices. Without DTR, the console server only sees the device go quiet.
+
+The [User Guide](docs/user-guide.md) covers cabling, pinouts and scripted demos in
+more detail.
 
 ## License
 
