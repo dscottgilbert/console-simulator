@@ -539,6 +539,7 @@ class Session:
         self.boot_next = 0.0
         self.boot_interval = 0.0
         self.power_on_at = None
+        self.primary = True  # this port logs power and boot events for the device
         self.reset()
 
     # ---- state -----------------------------------------------------------
@@ -737,6 +738,20 @@ class Session:
         self.reset()
         self.hostname, self.enable_secret = cfg_keep
 
+    # Device state that belongs to the device, not to the console port it's cabled to
+    DEVICE_STATE = ("hostname", "enable_secret", "users", "extra_config",
+                    "last_config_change", "boot_time")
+
+    def adopt_state(self, other):
+        """Take the device state from the session on the port the device was last
+        cabled to, so config changes and uptime follow the device when it moves."""
+        for name in self.DEVICE_STATE:
+            setattr(self, name, copy.deepcopy(getattr(other, name)))
+
+    def _power_log(self, msg, *args):
+        # Every port's session tracks power and boot; only the device's port logs it.
+        log.log(logging.INFO if self.primary else logging.DEBUG, msg, *args)
+
     # ---- power cycle and boot replay --------------------------------------
     def power_cycle(self, off_seconds):
         """Simulate removing power: drop DTR/RTS, stay silent, then boot."""
@@ -758,7 +773,7 @@ class Session:
         self.boot_time = time.time()
         text = self.fill(self.p.get("boot_text", ""))
         if not text:
-            log.info("Power on (profile has no boot_text)")
+            self._power_log("Power on (profile has no boot_text)")
             self._boot_done()
             return
         self.boot_queue = text.replace("\r\n", "\n").split("\n")
@@ -768,7 +783,7 @@ class Session:
         self.boot_interval = duration / max(1, len(self.boot_queue))
         self.boot_next = time.time()
         self.booting = True
-        log.info("Booting: %d lines over %.1f s", len(self.boot_queue), duration)
+        self._power_log("Booting: %d lines over %.1f s", len(self.boot_queue), duration)
 
     def unplug(self):
         """Pull the console cable: DTR/RTS low, nothing in or out."""
@@ -786,8 +801,10 @@ class Session:
 
     def _boot_done(self):
         self.booting = False
-        log.info("Boot complete")
-        if self.p.get("boot_then_login"):
+        self._power_log("Boot complete")
+        # Only the cabled port shows the login prompt; other ports wait for Return
+        # after the device is plugged into them, as a real console would.
+        if self.p.get("boot_then_login") and self.plugged:
             self.start_session()
 
     def _boot_tick(self):
@@ -1468,6 +1485,8 @@ class Device:
             if i != active:
                 sess.unplug()
         self.active = active
+        self.last_active = active if active is not None else 0
+        self._set_primary()
         log.info("Ports: %s; device cabled to %s", ", ".join(
             f"[{i}] {n}" for i, n in enumerate(names)),
             names[active] if active is not None else "no port")
@@ -1498,9 +1517,18 @@ class Device:
         if self.active is not None and self.active != i:
             self.unplug()
         log.info("Plug into %s", self.names[i])
+        if i != self.last_active:
+            # Same device on a new port: bring its config and uptime along.
+            self.sessions[i].adopt_state(self.sessions[self.last_active])
+            self.last_active = i
+            self._set_primary()
         self.sessions[i].plug()
         self.active = i
         self.pending_plug = None
+
+    def _set_primary(self):
+        for i, sess in enumerate(self.sessions):
+            sess.primary = (i == self.last_active)
 
     def move(self, port, gap):
         i = self.index(port)
