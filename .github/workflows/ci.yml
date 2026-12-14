@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.8" }   # the oldest version the README supports
+          - { os: ubuntu-latest, python: "3.13" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Compile
+        run: python -m py_compile console_sim.py tools/usb_cable.py tools/capture/*.py
+
+      - name: Check every profile
+        run: |
+          set -e
+          for p in $(python console_sim.py --list-profiles | awk '{print $1}'); do
+            python console_sim.py --dump-profile "$p" > "/tmp/builtin-$p.json"
+            python console_sim.py --check-profile "/tmp/builtin-$p.json"
+          done
+          for f in profiles/*.json; do python console_sim.py --check-profile "$f"; done
+
+      - name: Self-test built-in profiles, every login mode
+        run: |
+          set -e
+          for p in $(python console_sim.py --list-profiles | awk '{print $1}'); do
+            for login in local line none; do
+              python console_sim.py --profile "$p" --login "$login" --selftest
+            done
+          done
+          CONSOLE_SIM_PASSWORD=from-env python console_sim.py --selftest
+
+      - name: Self-test the profile pack
+        run: |
+          set -e
+          for f in profiles/*.json; do
+            python console_sim.py --profile-file "$f" --selftest
+            python console_sim.py --profile-file "$f" --login none --selftest
+          done
+
+      - name: Capture a running simulator with the capture kit
+        run: |
+          set -e
+          python console_sim.py --tcp 2399 --profile-file profiles/qfx10002-72q.json --login none \
+              > /tmp/sim.log 2>&1 &
+          sleep 1
+          python tools/capture/capture.py --vendor junos --tcp 127.0.0.1:2399 --out /tmp/capture \
+              --listen 1 --timeout 10 --login-delay 0.3
+          kill %1
+          python console_sim.py --profile-file /tmp/capture/profile.json --login none --selftest
+
+      - name: Tools start
+        run: |
+          python tools/usb_cable.py --help > /dev/null
+          python tools/capture/capture.py --help > /dev/null
