@@ -39,6 +39,7 @@ import os
 import re
 import select
 import signal
+import stat
 import queue
 import threading
 import socket
@@ -350,50 +351,158 @@ class Node:
 # Transports
 # --------------------------------------------------------------------------
 
+def usb_identity(path):
+    """vendor:product:serial@usb-port of the USB adapter behind a serial device,
+    read from sysfs (Linux). None when the device isn't there or isn't on USB."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(st.st_mode):
+        return None
+    d = os.path.realpath(f"/sys/dev/char/{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}")
+    while d.startswith("/sys/devices/"):
+        if os.path.isfile(os.path.join(d, "idVendor")):
+            vals = []
+            for k in ("idVendor", "idProduct", "serial"):
+                try:
+                    with open(os.path.join(d, k), encoding="ascii", errors="replace") as f:
+                        vals.append(f.read().strip())
+                except OSError:
+                    vals.append("")
+            return f"{vals[0]}:{vals[1]}:{vals[2]}@{os.path.basename(d)}"
+        d = os.path.dirname(d)
+    return None
+
+
 class SerialTransport:
-    def __init__(self, port, baud, bytesize, parity, stopbits, xonxoff, rtscts, dtr, rts):
+    """A serial port. With wait=True a port that isn't there, or goes away (a USB
+    adapter unplugged), is retried every RETRY_S seconds instead of stopping the
+    simulator. With pin=True (Linux) the port only opens on the USB adapter it
+    first opened on, so another adapter that takes the same name isn't used."""
+
+    RETRY_S = 2.0
+
+    def __init__(self, port, baud, bytesize, parity, stopbits, xonxoff, rtscts, dtr, rts,
+                 wait=False, pin=False):
         try:
             import serial  # noqa
         except ImportError:
             sys.exit("pyserial is required for serial mode:  pip install pyserial")
-        import serial
-        try:
-            self.ser = serial.Serial(
-                port=port, baudrate=baud, bytesize=bytesize, parity=parity,
-                stopbits=stopbits, xonxoff=xonxoff, rtscts=rtscts, timeout=0)
-        except serial.SerialException as e:
-            sys.exit(f"Cannot open serial port: {e}")
-        # Assert DTR/RTS so the console server sees "something is connected".
-        try:
-            self.ser.dtr = dtr
-            self.ser.rts = rts
-        except Exception as e:  # some adapters / ptys don't support modem control
-            log.warning("Could not set DTR/RTS: %s", e)
+        self.port = port
+        self.settings = dict(baudrate=baud, bytesize=bytesize, parity=parity,
+                             stopbits=stopbits, xonxoff=xonxoff, rtscts=rtscts, timeout=0)
+        self.want = (dtr, rts)  # the lines the session wants, applied again on reopen
+        self.wait = wait or pin
+        self.pin = pin
+        self.identity = None
+        self.ser = None
         self._signals = None
-        log.info("Serial %s open at %d %d%s%s (dtr=%s rts=%s)", port, baud, bytesize,
-                 parity, stopbits, dtr, rts)
+        self._gone = False
+        self._next_try = 0.0
+        self._why = None
+        if not self._open() and not self.wait:
+            sys.exit(f"Cannot open serial port: {self._why}")
+
+    @property
+    def waiting(self):
+        return self.ser is None
+
+    def _note(self, why):
+        if why != self._why:
+            self._why = why
+            if self.wait and self.ser is None and why:
+                log.info("[%s] waiting: %s", self.port, why)
+
+    def _open(self):
+        import serial
+        ident = None
+        if self.pin:
+            ident = usb_identity(self.port)
+            if ident is None:
+                self._note("not there, or not a USB adapter")
+                return False
+            if self.identity and ident != self.identity:
+                self._note(f"a different adapter ({ident}) is on it; waiting for {self.identity}")
+                return False
+        ser = serial.Serial()
+        ser.port = self.port
+        ser.apply_settings(self.settings)
+        ser.dtr, ser.rts = self.want  # applied as the port opens
+        try:
+            ser.open()
+        except (serial.SerialException, OSError) as e:
+            self._note(str(e))
+            return False
+        self.ser = ser
+        if self.pin and self.identity is None:
+            self.identity = ident
+            log.info("[%s] pinned to adapter %s", self.port, ident)
+        self._signals = None
+        self._why = None
+        b = self.settings
+        log.info("Serial %s open at %d %d%s%s (dtr=%s rts=%s)", self.port, b["baudrate"],
+                 b["bytesize"], b["parity"], b["stopbits"], self.want[0], self.want[1])
+        return True
+
+    def _lost(self, e):
+        if not self.wait:
+            raise e
+        log.info("[%s] lost the port (%s); waiting for it to come back", self.port, e)
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
+        self._gone = True  # the session ends, as when a TCP client goes
+        self._next_try = time.time() + self.RETRY_S
+        self._why = "lost"
 
     def read(self, timeout):
+        import serial
+        if self.ser is None:
+            if time.time() >= self._next_try:
+                self._next_try = time.time() + self.RETRY_S
+                if self._open():
+                    return b""
+            time.sleep(timeout)
+            return b""
         end = time.time() + timeout
-        while True:
-            n = self.ser.in_waiting
-            if n:
-                return self.ser.read(n)
-            if time.time() >= end:
-                return b""
-            time.sleep(0.01)
+        try:
+            while True:
+                n = self.ser.in_waiting
+                if n:
+                    data = self.ser.read(n)
+                    if data:
+                        return data
+                if time.time() >= end:
+                    return b""
+                time.sleep(0.01)
+        except (serial.SerialException, OSError) as e:
+            self._lost(e)
+            return b""
 
     def write(self, data):
-        self.ser.write(data)
+        import serial
+        if self.ser is None:
+            return
+        try:
+            self.ser.write(data)
+        except (serial.SerialException, OSError) as e:
+            self._lost(e)
 
     def take_new_connection(self):
         return False
 
     def take_disconnect(self):
-        return False
+        g, self._gone = self._gone, False
+        return g
 
     def set_lines(self, dtr, rts):
         """Drive DTR/RTS, e.g. low while the simulated device is powered off."""
+        self.want = (dtr, rts)
+        if self.ser is None:
+            return
         try:
             self.ser.dtr = dtr
             self.ser.rts = rts
@@ -401,6 +510,8 @@ class SerialTransport:
             log.warning("Could not set DTR/RTS: %s", e)
 
     def signal_changes(self):
+        if self.ser is None:
+            return None
         try:
             cur = {"CTS": self.ser.cts, "DSR": self.ser.dsr, "CD": self.ser.cd, "RI": self.ser.ri}
         except Exception:
@@ -1576,7 +1687,8 @@ class Device:
             "powered": live.powered,
             "booting": live.booting,
             "ports": [{"index": i, "name": n, "plugged": s.plugged,
-                       "session": STATE_NAMES[s.state]}
+                       "session": STATE_NAMES[s.state],
+                       "waiting": getattr(s.t, "waiting", False)}
                       for i, (n, s) in enumerate(zip(self.names, self.sessions))],
         }
 
@@ -1915,6 +2027,13 @@ def parse_args(argv=None):
     ser.add_argument("--rtscts", action="store_true", help="hardware flow control")
     ser.add_argument("--no-dtr", action="store_true", help="leave DTR deasserted")
     ser.add_argument("--no-rts", action="store_true", help="leave RTS deasserted")
+    ser.add_argument("--wait-for-port", action="store_true",
+                     help="a serial port that isn't there, or goes away, is retried every "
+                          "2 s instead of stopping the simulator")
+    ser.add_argument("--pin-adapter", action="store_true",
+                     help="(Linux) open each serial port only on the USB adapter it first "
+                          "opened on (vendor, product, serial number, USB port); implies "
+                          "--wait-for-port")
 
     dev = ap.add_argument_group("device")
     dev.add_argument("--profile", default="c9300", help=f"built-in: {', '.join(PROFILES)}")
@@ -2043,6 +2162,8 @@ def main(argv=None):
     log.info("Login mode: %s (user %s / priv %d), enable secret %s", args.login,
              args.username, args.privilege, "set" if args.enable_secret else "none")
 
+    if args.pin_adapter and not sys.platform.startswith("linux"):
+        sys.exit("--pin-adapter reads USB details from sysfs, so it needs Linux")
     if args.api and not args.api_token and not is_loopback(args.api_bind):
         sys.exit("--api-bind other than loopback needs --api-token (or CONSOLE_SIM_API_TOKEN)")
 
@@ -2050,7 +2171,8 @@ def main(argv=None):
     for dev in args.port:
         transports.append(SerialTransport(dev, args.baud, args.bytesize, args.parity,
                                           args.stopbits, args.xonxoff, args.rtscts,
-                                          not args.no_dtr, not args.no_rts))
+                                          not args.no_dtr, not args.no_rts,
+                                          wait=args.wait_for_port, pin=args.pin_adapter))
         names.append(dev)
     for tcp_port in args.tcp:
         transports.append(TcpTransport(tcp_port, args.bind))
