@@ -1,0 +1,13 @@
+# Lantronix SM24TBT4XPA managed switch. Read-only: show commands only.
+# Checked against a capture on firmware 8.50.0204.
+name: Lantronix SM24TBT4XPA
+os: Lantronix switch
+paging: terminal length 0
+command: show version
+command: show running-config
+command: show interface * status
+command: show ip interface brief
+command: show vlan
+command: show lldp neighbors
+command: show clock
+logout: exit

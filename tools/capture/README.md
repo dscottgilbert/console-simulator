@@ -27,6 +27,8 @@ Pick the command file for the device:
 | Cisco Nexus | `nxos` |
 | Cisco Catalyst 9000, ISR 4000 | `iosxe` |
 | Cisco Catalyst 2960, 3560, 3750 | `ios` |
+| Lantronix SLC 8000, SLC9000, EMG | `slc` |
+| Lantronix SM24TBT4XPA | `sm24` |
 | TP-Link SG3428X and other JetStream | `tplink` |
 
 `--vendor` also takes a path to your own command file in the same format.
@@ -63,7 +65,7 @@ The `--out` folder holds four files:
 | `LOCAL-raw-transcript.log` | Keep in the lab. Everything the console sent, unscrubbed. |
 | `LOCAL-capture.json` | Keep in the lab. Used to rebuild the profile. |
 
-The scrubber replaces, consistently across the capture: the hostname with `{hostname}`, the chassis serial with `{serial}` (other serials with `SIMSN0001`...), MAC addresses with locally administered ones in the same format, IPv4 addresses with 192.0.2.x, 198.51.100.x, 203.0.113.x and then 198.18.x.x, IPv6 with 2001:db8::x, user names, domain names with `example.net`, LLDP and CDP neighbor names, and secrets (passwords, hashes, keys, SNMP communities, certificates, SNMP location and contact) with `<removed>`.
+The scrubber replaces, consistently across the capture: the hostname with `{hostname}`, the chassis serial with `{serial}` (other serials with `SIMSN0001`...), MAC addresses with locally administered ones in the same format, IPv4 addresses with 192.0.2.x, 198.51.100.x, 203.0.113.x and then 198.18.x.x, IPv6 with 2001:db8::x, user names, domain names with `example.net`, Lantronix device IDs (`00204A...`) with `00204ASIMDEVICE...`, LLDP and CDP neighbor names, and secrets (passwords, hashes, keys, SNMP communities, certificates, SNMP location and contact) with `<removed>`.
 
 Read the report's **Check these by hand** table. If a word there is a real serial number, asset tag, site name or domain, rebuild the profile with it replaced (no need to reconnect):
 

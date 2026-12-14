@@ -196,7 +196,8 @@ attributions. Every profile passes `--check-profile` and `--selftest`.
 
 `tools/capture/` records a real device's console into a recorded profile, over a
 serial port, SSH to a console server port, or TCP. It has read-only command lists for
-IOS, IOS-XE, NX-OS, Junos, EOS, AOS-CX, AOS-Switch and TP-Link JetStream, paces and
+IOS, IOS-XE, NX-OS, Junos, EOS, AOS-CX, AOS-Switch, TP-Link JetStream, Lantronix SLC
+and EMG, and the Lantronix SM24TBT4XPA, paces and
 resends commands for slow consoles, stops on a refused login, and scrubs hostnames,
 serials, MAC and IP addresses, users, neighbor names and secrets before anything
 leaves the lab. See [tools/capture/README.md](tools/capture/README.md).

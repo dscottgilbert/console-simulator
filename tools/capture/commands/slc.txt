@@ -1,0 +1,11 @@
+# Lantronix SLC 8000, SLC9000 and EMG console managers. Read-only: show and admin version only.
+# "show sysconfig" is left out: it runs to about 150 KB and lists every user and port.
+name: Lantronix SLC and EMG
+os: SLC
+command: admin version
+command: show network port 1
+command: show network port 2
+command: show deviceport names
+command: show datetime
+command: show px status
+logout: logout
