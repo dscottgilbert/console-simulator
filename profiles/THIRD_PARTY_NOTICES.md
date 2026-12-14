@@ -21,6 +21,6 @@ The `provenance` block in each profile records its source and what changed.
 | `aoscx-6300m-48g-4sfp56.json` | Oxidized commit d4cf779, `spec/model/data/aoscx#6300M-48G-4SFP56_10.13.1101#simulation.yaml` (console login and error text added from default AOS-CX behavior) |
 | `fortigate-60f.json` | ntc-templates commit d0f5c62f8d, `tests/fortinet/get_system_status/fortinet_get_system_status_7.4.8.raw` (prompt, login and error text added from default FortiOS behavior) |
 
-`c3560cg-8tc.json` was captured from lab hardware and scrubbed (hostname, serial numbers, MAC and IP addresses, secrets). No third-party license applies to it.
+`c3560cg-8tc.json`, `slc9016-16u-16e.json`, `slc8032.json`, `emg7500.json` and `sm24tbt4xpa.json` were captured from lab hardware with the capture kit and scrubbed (hostname, serial numbers, MAC and IP addresses, device IDs, user names, secrets). No third-party license applies to them.
 
 Vendor copyright lines that appear inside command output (for example in `show version`) are part of the recorded device output and are kept as recorded.

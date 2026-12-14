@@ -1,0 +1,35 @@
+{
+  "engine": "verbatim",
+  "vendor": "Lantronix",
+  "model": "EMG751001",
+  "pid": "EMG751001",
+  "version": "9.7.0.2R3",
+  "os_type": "SLC",
+  "description": "Lantronix EMG 7500 edge management gateway with cellular.",
+  "hostname": "LAB-DEVICE",
+  "serial": "SIMSN0000",
+  "prompt": "[{hostname}]> ",
+  "username_prompt": "\rlogin: ",
+  "password_prompt": "Password: ",
+  "session_end_text": "Logging out...\r\n\r\n\r\n\r\nWelcome to the EMG\n\n\rlogin: ",
+  "logout_commands": [
+    "exit",
+    "logout",
+    "quit"
+  ],
+  "commands": {
+    "admin version": "___Current Version_____________________________________________________________\nModel: EMG751001\nFirmware Version: 9.7.0.2R3\nFirmware Built: Thu Oct  8 16:40:21 2026\nFirmware Updated: Fri Oct 30 17:03:38 2026\nOS Version: IT Management Gateway OS 7.0\nBootloader Version: 2.0.0.0R10\nS/N: {serial}\nDevice ID: 00204ASIMDEVICE00000000000000001\nMemory: 512 MB\nFlash Size: 512 MB\nPower Supply: external DC\nNumber of External USB Ports: 1\nCellular Modem: Installed\nCellular Firmware Version: 02.24.05.06\nCellular Carrier: GENERIC\nCellular USBNet Driver Version: 2020-08-17/SWI_2.64\nCellular Serial Driver Version: 2020-08-17/SWI_2.42\nWiFi: Not Installed\nEthernet Switch: Not Installed\nInternal Modem: Not Installed\nEth1 HW Address: 02:00:00:00:00:01\nEth2 HW Address: 02:00:00:00:00:02\nCellular Modem HW Address: 02:00:00:00:00:03\nMain Board Revision: 030-0716-00(C)\nI/O Module Type(s): RJ45-04, \nI/O Module Revision(s): 04SPC,  \nConnectivity Module Type(s): , \nConnectivity Module Revision(s): , \nAdmin Password <removed> to Device: Enabled\nUptime: 6 days, 0 hours, 1 minute\nSoftware Revisions:\n  Kernel: 3.6.5\n  Web/TLS: OpenSSL 1.1.1w  11 Sep 2023\n  SSH/TLS: OpenSSH_10.5p1, OpenSSL 1.1.1w  11 Sep 2023\n  Telnet: netkit-telnet-0.17\n  NTP: ntpd 4.2.8p17@1.4004-o Thu Oct  8 20:27:03 UTC 2026 (1)\n  SMB/CIFS: Version 3.6.14\n  RIP: 1.2.4\n  Web Server: mini_httpd/1.30\n  PAM/NIS: 1.3.1\n  LDAP: 153\n  RADIUS: 3.0.0\n  Kerberos: 2.4.8\n  TACACS+: 1.6.0\n  ShellInABox: 2.19\n  VPN: Linux strongSwan U5.9.0/K3.6.5\n  Expect: 5.45.4\n  Tcl: 8.6\n  Python: 3.6.7\n  Dnsmasq: 2.84\n  Syslog: 2.4.4\n  NET-SNMP: 5.9\n\nBootloader Configuration:\n  Number of Ports: 4\n  Model Number: 124\n  Product Name: EMG\n  Options: 00000000000000000000000000ffff01\n  Features: 0xffff\n",
+    "show network port 1": "___Current Ethernet Settings___________________________________________________\nIPv6: disabled\nEthernet Port 1: DHCP enabled\nIP Address: 192.0.2.176      Subnet Mask: 255.255.255.0\nIPv6 Address: <none>\nMode: Auto-negotiate (Auto-negotiation: Yes, Speed: 1000Mb/s, Duplex: Full)\nMTU: 1500\nHW Address: 02:00:00:00:00:01\nMulticast Group Address: 239.255.255.251\nMulticast Group Address: 224.0.0.1\nLink State: Up\nEthernet Counters:\n  Rx Bytes: 102886591\n  Rx Packets: 1470295\n  Rx Errors: 0\n  Rx Multicast: 0\n  Tx Bytes: 35033480\n  Tx Packets: 442605\n  Tx Errors: 0\n",
+    "show network port 2": "___Current Ethernet Settings___________________________________________________\nIPv6: disabled\nEthernet Port 2: DHCP enabled\nIP Address: <none>  Subnet Mask: <none>\nIPv6 Address: <none>\nMode: Auto-negotiate (Auto-negotiation: Yes, Speed: Unknown!, Duplex: Half)\nMTU: 1500\nHW Address: 02:00:00:00:00:02\nMulticast Group Address: 224.0.0.1\nLink State: Down\nEthernet Counters:\n  Rx Bytes: 0\n  Rx Packets: 0\n  Rx Errors: 0\n  Rx Multicast: 0\n  Tx Bytes: 0\n  Tx Packets: 0\n  Tx Errors: 0\n",
+    "show deviceport names": "___Current Device Port Names___________________________________________________\n 01 - Port-1                         \n 02 - Port-2                         \n 03 - Port-3                         \n 04 - Port-4                         \n",
+    "show datetime": "Date/Time: Fri Dec 11 18:27:48 2026\nTimezone: EST5EDT\nUptime: 6 days, 0 hours, 1 minute\n"
+  },
+  "provenance": {
+    "source": "console capture from lab hardware",
+    "captured_utc": "2026-12-11T23:29:02Z",
+    "via": "ssh to a console-server port",
+    "tool": "console-simulator capture kit 1",
+    "command_file": "slc",
+    "scrubbed": "hostname, serial numbers, MAC and IP addresses, user names, domain names, secrets, SNMP location and contact"
+  }
+}
