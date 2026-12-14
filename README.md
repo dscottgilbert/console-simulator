@@ -186,6 +186,19 @@ Six are derived from Apache-2.0 test data in Oxidized, ntc-templates and Unicon;
 records its source and what was changed, and `profiles/THIRD_PARTY_NOTICES.md` has the
 attributions. Every profile passes `--check-profile` and `--selftest`.
 
+### Capture kit
+
+`tools/capture/` records a real device's console into a recorded profile, over a
+serial port, SSH to a console server port, or TCP. It has read-only command lists for
+IOS, IOS-XE, NX-OS, Junos, EOS, AOS-CX, AOS-Switch and TP-Link JetStream, paces and
+resends commands for slow consoles, stops on a refused login, and scrubs hostnames,
+serials, MAC and IP addresses, users, neighbor names and secrets before anything
+leaves the lab. See [tools/capture/README.md](tools/capture/README.md).
+
+```
+python3 tools/capture/capture.py --vendor junos --serial /dev/ttyUSB0 --out junos-ex2300
+```
+
 ## Command-line options
 
 **Where to listen** (one required)

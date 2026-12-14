@@ -1,0 +1,19 @@
+# Cisco IOS-XE (Catalyst 9000, ISR 4000, ASR 1000). Read-only: show commands only.
+name: Cisco IOS-XE
+os: IOS-XE
+paging: terminal length 0
+paging: terminal width 0
+enable: enable
+command: show version
+command: show inventory
+command: show running-config
+command: show ip interface brief
+command: show interfaces status
+command: show interfaces description
+command: show vlan brief
+command: show cdp neighbors
+command: show lldp neighbors
+command: show boot
+command: show clock
+command: show privilege
+logout: exit

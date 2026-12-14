@@ -1,0 +1,13 @@
+# TP-Link JetStream and Omada managed switches (SG3428X, SG3428XMP, SG3210). Read-only: show commands only.
+name: TP-Link JetStream
+os: TP-Link
+enable: enable
+command: show system-info
+command: show image-info
+command: show boot
+command: show running-config
+command: show interface status
+command: show vlan
+command: show lldp neighbor-information interface
+command: show system-time
+logout: exit

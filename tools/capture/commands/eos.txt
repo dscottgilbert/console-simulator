@@ -1,0 +1,17 @@
+# Arista EOS (7000 series). Read-only: show commands only.
+name: Arista EOS
+os: EOS
+paging: terminal length 0
+paging: terminal width 32767
+enable: enable
+command: show version
+command: show inventory
+command: show hostname
+command: show running-config
+command: show interfaces status
+command: show interfaces description
+command: show ip interface brief
+command: show vlan brief
+command: show lldp neighbors
+command: show clock
+logout: exit

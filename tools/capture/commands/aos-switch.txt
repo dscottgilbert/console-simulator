@@ -1,0 +1,17 @@
+# HPE Aruba AOS-Switch, formerly ProCurve (2530, 2930, 3810, 5400R). Read-only: show commands only.
+# The console opens with "Press any key to continue"; the script presses Return for it.
+# "logout" asks "Do you want to log out [y/n]?"; the question is kept as the session end text.
+name: HPE Aruba AOS-Switch
+os: AOS-Switch
+paging: no page
+command: show version
+command: show system
+command: show modules
+command: show running-config
+command: show interfaces brief
+command: show ip
+command: show vlans
+command: show lldp info remote-device
+command: show flash
+command: show time
+logout: logout

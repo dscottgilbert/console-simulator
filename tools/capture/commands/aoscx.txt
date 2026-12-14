@@ -1,0 +1,14 @@
+# HPE Aruba AOS-CX (CX 6000, 6100, 6200, 6300, 8000 series). Read-only: show commands only.
+name: HPE Aruba AOS-CX
+os: AOS-CX
+paging: no page
+command: show version
+command: show system
+command: show module
+command: show running-config
+command: show interface brief
+command: show ip interface brief
+command: show vlan
+command: show lldp neighbor-info
+command: show clock
+logout: exit
