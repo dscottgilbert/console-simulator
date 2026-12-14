@@ -1478,14 +1478,17 @@ class Device:
         self.args = args
         self.pending_plug = None  # (time, index) during a move
         self.lock = threading.Lock()
-        active = args.active
-        if active is not None and not 0 <= active < len(sessions):
+        home = args.active
+        if not 0 <= home < len(sessions):
             sys.exit(f"--active must be between 0 and {len(sessions) - 1}")
+        # --start-unplugged: cabled to no port, but --active is still the port a
+        # plug with no port goes to.
+        active = None if getattr(args, "start_unplugged", False) else home
         for i, sess in enumerate(sessions):
             if i != active:
                 sess.unplug()
         self.active = active
-        self.last_active = active if active is not None else 0
+        self.last_active = home
         self._set_primary()
         log.info("Ports: %s; device cabled to %s", ", ".join(
             f"[{i}] {n}" for i, n in enumerate(names)),
@@ -1511,9 +1514,11 @@ class Device:
         self.pending_plug = None
 
     def plug(self, port):
+        """Cable the device to a port. With no port, it goes back to the port it
+        was last cabled to (or --active, if it hasn't been cabled yet)."""
         i = self.index(port)
         if i is None:
-            raise ValueError("no port given and the device isn't cabled to one")
+            i = self.last_active
         if self.active is not None and self.active != i:
             self.unplug()
         log.info("Plug into %s", self.names[i])
@@ -1566,6 +1571,7 @@ class Device:
             "pid": live.p.get("pid"),
             "engine": live.p.get("engine", "cisco"),
             "cabled_to": self.names[self.active] if self.active is not None else None,
+            "last_cabled_to": self.names[self.last_active],
             "moving_to": self.names[self.pending_plug[1]] if self.pending_plug else None,
             "powered": live.powered,
             "booting": live.booting,
@@ -1802,7 +1808,8 @@ def parse_args(argv=None):
                       help="port the device starts cabled to (ports are numbered in the "
                            "order given, serial first, then TCP)")
     move.add_argument("--start-unplugged", action="store_true",
-                      help="start with the device cabled to no port")
+                      help="start with the device cabled to no port; a plug with no port "
+                           "then cables it to --active")
     move.add_argument("--move-gap", type=float, default=2.0, metavar="SECONDS",
                       help="default time a move leaves the device unplugged")
     move.add_argument("--api", type=int, metavar="PORT",
@@ -1890,8 +1897,6 @@ def main(argv=None):
 
     cls = VerbatimSession if profile.get("engine") == "verbatim" else Session
     sessions = [cls(t, profile, args) for t in transports]
-    if args.start_unplugged:
-        args.active = None
     device = Device(sessions, names, args)
     api = ControlAPI(device, args.api_bind, args.api, args.api_token) if args.api else None
 

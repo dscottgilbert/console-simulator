@@ -227,7 +227,7 @@ the environment variable, then the default.
 | Option                  | Description                                                  | Default     |
 |-------------------------|--------------------------------------------------------------|-------------|
 | `--active INDEX`        | Port the device starts cabled to                             | `0`         |
-| `--start-unplugged`     | Start cabled to no port                                      | off         |
+| `--start-unplugged`     | Start cabled to no port; a plug with no port then uses `--active` | off    |
 | `--move-gap SECONDS`    | Default time a move leaves the device unplugged              | `2`         |
 | `--api PORT`            | Serve the HTTP control API on this port                      | off         |
 | `--api-bind ADDRESS`    | API bind address (non-loopback needs a token)                | `127.0.0.1` |
@@ -301,7 +301,8 @@ python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 \
     --profile-file my_switch.json --api 8765
 ```
 
-- `--active N` picks the starting port (default 0); `--start-unplugged` starts on none.
+- `--active N` picks the starting port (default 0); `--start-unplugged` starts on none
+  and keeps `--active` as the port a plug with no port goes to.
 - The device's config changes and uptime move with it. Only the port it's cabled to
   shows the login prompt after a boot.
 - On a TCP port an unplug can't drop a line, so the client stays connected: the
@@ -313,9 +314,9 @@ python3 console_sim.py --port /dev/ttyUSB0 --port /dev/ttyUSB1 \
 
 | Request | Body (JSON, all optional) | Effect |
 |---|---|---|
-| `GET /status` | | Device identity, the port it's cabled to, power and boot state, per-port state |
+| `GET /status` | | Device identity, the port it's cabled to (`cabled_to`) and was last cabled to (`last_cabled_to`), power and boot state, per-port state |
 | `POST /unplug` | | Pull the cable from the current port |
-| `POST /plug` | `{"port": 1}` | Cable the device to a port (index or name, such as `/dev/ttyUSB1` or `tcp:2401`) |
+| `POST /plug` | `{"port": 1}` | Cable the device to a port (index or name, such as `/dev/ttyUSB1` or `tcp:2401`). With no port, back to the port it was last cabled to |
 | `POST /move` | `{"port": 1, "gap": 2}` | Unplug, wait `gap` seconds (default `--move-gap`, 2), plug into the port |
 | `POST /power-cycle` | `{"off_seconds": 3}` | Power off, then boot (see Power cycle and boot replay) |
 | `POST /lines` | `{"port": 0, "dtr": false, "rts": false}` | Set DTR and RTS on a port without changing anything else |
