@@ -399,6 +399,24 @@ config-mode changes. That's the point of the test: the console server should see
 same device turn up on a different port. After a move the new port waits for Return,
 as a real console does when a cable is plugged in.
 
+### A real cable pull
+
+On a serial port, unplug lowers DTR and RTS. If your console cable holds CD high by
+itself, the console server may still think a device is there. On Linux,
+`tools/usb_cable.py` switches the adapter's USB port off and on, which drops every
+line, as pulling the cable does. Run the simulator with `--wait-for-port` so it
+waits while an adapter is off, then:
+
+```bash
+sudo tools/usb_cable.py out /dev/serial/by-path/B      # keep the spare adapter off
+sudo tools/usb_cable.py move /dev/serial/by-path/A /dev/serial/by-path/B \
+    --gap 5 --api http://127.0.0.1:8765
+sudo tools/usb_cable.py release                        # when you're done
+```
+
+It needs root, and a USB socket whose power can be switched (the computer's own
+sockets usually can; many external hubs can't). The README lists the details.
+
 ## 10. Scripting with the control API
 
 `--api PORT` starts the control API. Every call returns the device status as JSON.

@@ -354,6 +354,47 @@ page can't drive the API.
 curl -s -X POST localhost:8765/move -H 'Content-Type: application/json' -d '{"port": 1}'
 ```
 
+## Real cable pull (Linux)
+
+An unplug drops DTR and RTS, but many USB console cables hold CD high on their own,
+so some console servers still see a cable. `tools/usb_cable.py` pulls the cable for
+real: it switches the adapter's USB port off through sysfs, so DSR, CTS and CD all
+fall, and switches it back on to put the cable back. It writes to
+`/sys/bus/usb/devices/.../usbN-portM/disable`, so it runs as root, separate from the
+simulator.
+
+```
+# The simulator, waiting for adapters that are switched off
+python3 console_sim.py --port /dev/serial/by-path/A --port /dev/serial/by-path/B \
+    --wait-for-port --api 8765
+
+sudo tools/usb_cable.py out /dev/serial/by-path/B     # only A is powered: one device, one port
+sudo tools/usb_cable.py move /dev/serial/by-path/A /dev/serial/by-path/B --gap 5 \
+    --api http://127.0.0.1:8765
+sudo tools/usb_cable.py release                       # everything it switched off goes back on
+```
+
+| Command | Effect |
+|---|---|
+| `status PORT...` | Each adapter's USB port and whether it's on |
+| `out PORT` / `in PORT` | Pull the cable or put it back, with no time limit |
+| `move FROM TO [--gap 5]` | FROM off, wait, TO on. FROM stays off, so the device's hostname and serial never show on two console server ports at once |
+| `release [PORT...]` | Switch back on the ports it switched off, and forget them |
+
+- With `--api` it also tells the simulator: `out` unplugs, `in` plugs into PORT, and
+  `move` unplugs and then plugs into TO after the gap. Use the same port names for
+  both tools. A token comes from `--api-token-file` or `CONSOLE_SIM_API_TOKEN`.
+- An adapter that's switched off has no `/dev` entry, so the tool remembers each
+  switch it turned off, with the adapter's identity, in
+  `/run/console-sim-usb-cable.json` (`--state`). It won't switch a port that now has
+  a different USB device on it.
+- It refuses to switch off an adapter that carries more than one line (a dual-port
+  adapter) unless you add `--force`.
+- The hub has to cut port power. Most root-hub ports (the computer's own USB
+  sockets) do. Many cheap external hubs don't: the port reads off, but the adapter
+  stays powered and the console server still sees it. Try `out` and watch the
+  adapter's LED or the console server's port status.
+
 ## Self-test
 
 `--selftest` logs in the way a console server would, runs one command and exits 0
