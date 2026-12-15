@@ -372,7 +372,8 @@ the index (`0`, `1`) or the name (`/dev/ttyUSB1`, `tcp:2401`).
 | Move to port 1, 3 seconds unplugged | `POST /move` with `{"port": 1, "gap": 3}` |
 | Pull the cable | `POST /unplug` |
 | Plug into port 0 | `POST /plug` with `{"port": 0}` |
-| Start with no cable | `--start-unplugged` |
+| Plug back into the port it was last on | `POST /plug` with no body |
+| Start with no cable | `--start-unplugged` (a plug with no port then uses `--active`) |
 | Start on port 1 | `--active 1` |
 
 On a serial port, unplugged means DTR and RTS low and nothing in or out. On a TCP
