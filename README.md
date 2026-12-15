@@ -163,6 +163,29 @@ at privilege 15 only through `--privilege 15` (with `--login local`) or
 `--line-privilege 15` (with `--login none`). Login, the session-end text and
 logging work as in the Cisco engine.
 
+### Profile pack
+
+`profiles/` holds ready-to-use profiles for other vendors' consoles:
+
+| File | Device | Engine |
+|---|---|---|
+| `c9200l-24p-4g.json` | Cisco Catalyst 9200L-24P-4G, IOS-XE 17.9 | verbatim |
+| `c3560cg-8tc.json` | Cisco Catalyst 3560CG-8TC, IOS 15.2 | Cisco (`base` c2960x) |
+| `n9k-c93180yc-fx3.json` | Cisco Nexus 93180YC-FX3, NX-OS 10.4 | verbatim |
+| `qfx10002-72q.json` | Juniper QFX10002-72Q, Junos 23.4 | verbatim |
+| `dcs-7050sx3-48yc8.json` | Arista 7050SX3-48YC8, EOS 4.29 | verbatim |
+| `aoscx-6300m-48g-4sfp56.json` | HPE Aruba 6300M, AOS-CX 10.13 | verbatim |
+| `fortigate-60f.json` | Fortinet FortiGate 60F, FortiOS 7.4 | verbatim |
+
+```
+python3 console_sim.py --tcp 2323 --profile-file profiles/qfx10002-72q.json
+```
+
+Six are derived from Apache-2.0 test data in Oxidized, ntc-templates and Unicon; the
+3560CG was recorded from lab hardware and scrubbed. Each profile's `provenance` block
+records its source and what was changed, and `profiles/THIRD_PARTY_NOTICES.md` has the
+attributions. Every profile passes `--check-profile` and `--selftest`.
+
 ## Command-line options
 
 **Where to listen** (one required)

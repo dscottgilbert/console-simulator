@@ -1,0 +1,26 @@
+{
+  "engine": "verbatim",
+  "description": "Arista DCS-7050SX3-48YC8, EOS 4.29.2F (inventory and config only)",
+  "hostname": "ARISTA-7050",
+  "serial": "SSJ00000000",
+  "pid": "DCS-7050SX3-48YC8",
+  "os_type": "EOS",
+  "version": "4.29.2F",
+  "prompt": "{hostname}#",
+  "commands": {
+    "show inventory | no-more": "System Information\n  Model                     Description\n  ------------------------- ------------------------------------\n  DCS-7050SX3-48YC8         48x25GbE SFP+ & 8x100GbE QSFP Switch\n  HW Version    Serial Number    Mfg Date\n  ------------  ---------------  ----------\n  11.03         {serial}      2021-05-14\n",
+    "show running-config | no-more | exclude ! Time:": "! device: {hostname} (DCS-7050SX3-48YC8, EOS-4.29.2F)\n!\nno aaa root\n!\ntransceiver qsfp default-mode 4x10G\n!\nservice routing protocols model multi-agent\n!\nhostname {hostname}\n!\nspanning-tree mode mstp\n!\nsnmp-server community <removed> ro\nsnmp-server host 192.0.2.10 version 1 string123\nsnmp-server host 192.0.2.11 version 2c string456\n!\ninterface Management1\n   ip address 192.0.2.10/24\n!\nip routing\n!\nend\n"
+  },
+  "provenance": {
+    "source": "github.com/ytti/oxidized",
+    "path": "spec/model/data/eos#DCS-7050SX3-48YC8_4.29.2F#simulation.yaml",
+    "commit": "d4cf7792d92a2a14c4abc7eab24c1e4b2ce6ee48",
+    "license": "Apache-2.0",
+    "modified": "converted to console-simulator profile; hostname and chassis serial replaced by placeholders; IPv4 addresses, secrets and keys scrubbed; contributor annotations removed; console login text added from default EOS behavior"
+  },
+  "unknown_command_text": "% Invalid input\r\n",
+  "login_banner": "\r\n",
+  "username_prompt": "{hostname} login: ",
+  "password_prompt": "Password: ",
+  "login_failed_text": "Login incorrect\r\n"
+}

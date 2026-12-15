@@ -1,0 +1,29 @@
+{
+  "engine": "verbatim",
+  "description": "Fortinet FortiGate-60F, FortiOS 7.4.8 (get system status only)",
+  "hostname": "FGT-60F",
+  "serial": "FGT60ABC3303F26X",
+  "pid": "FortiGate-60F",
+  "os_type": "FortiOS",
+  "version": "7.4.8",
+  "prompt": "{hostname} # ",
+  "login_banner": "\r\n",
+  "username_prompt": "{hostname} login: ",
+  "password_prompt": "Password: ",
+  "login_failed_text": "Login incorrect\r\n",
+  "unknown_command_text": "Unknown action 0\r\nCommand fail. Return code -61\r\n",
+  "session_end_text": "\r\n",
+  "logout_commands": [
+    "exit"
+  ],
+  "commands": {
+    "get system status": "Version: FortiGate-60F v7.4.8,build2795,250523 (GA.M)\nFirst GA patch build date: 230509\nCurrent Security Level: Low\nFirmware Signature: certified\nVirus-DB: 93.06337(2025-11-26 16:20)\nExtended DB: 93.06337(2025-11-26 16:20)\nAV AI/ML Model: 4.03476(2025-11-26 19:45)\nIPS-DB: 34.00122(2025-11-20 01:21)\nIPS-ETDB: 0.00000(2001-01-01 00:00)\nAPP-DB: 34.00124(2025-11-25 00:56)\nFMWP-DB: 25.00090(2025-09-15 13:20)\nIPS Malicious URL Database: 5.00603(2025-11-21 01:46)\nIoT-Detect: 35.00125(2025-11-25 16:28)\nOT-Detect-DB: 34.00123(2025-11-21 15:16)\nOT-Patch-DB: 34.00123(2025-11-21 13:21)\nOT-Threat-DB: 34.00122(2025-11-20 01:20)\nIPS-Engine: 7.00575(2025-07-03 18:00)\nSerial-Number: {serial}\nBIOS version: 05000009\nSystem Part-Number: P24286-07\nLog hard disk: Not available\nHostname: {hostname}\nPrivate Encryption: Disable\nOperation Mode: NAT\nCurrent virtual domain: root\nMax number of virtual domains: 10\nVirtual domains status: 1 in NAT mode, 0 in TP mode\nVirtual domain configuration: disable\nFIPS-CC mode: disable\nCurrent HA mode: standalone\nBranch point: 2795\nRelease Version Information: GA\nSystem time: Tue Dec  2 08:51:00 2025\nLast reboot reason: power cycle\n"
+  },
+  "provenance": {
+    "source": "github.com/networktocode/ntc-templates",
+    "path": "tests/fortinet/get_system_status/fortinet_get_system_status_7.4.8.raw",
+    "commit": "d0f5c62f8d30a24ae1daa3ae3ee4746a95353c5a",
+    "license": "Apache-2.0",
+    "modified": "converted to console-simulator profile; hostname and serial replaced by placeholders; prompt, console login and error text written from default FortiOS behavior, not recorded"
+  }
+}
