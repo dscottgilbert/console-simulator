@@ -319,6 +319,10 @@ Commands match exactly first, then without any `| ...` suffix, then by unique
 abbreviation. Anything else gets `unknown_command_text` and is listed when the
 simulator exits, so the exit summary is your to-do list of captures.
 
+`--check-profile edge-1.json` checks the file itself: structure, field types, key
+typos, duplicate commands, and IP addresses that look like they came from a real
+network. Run it before you share a profile.
+
 For a quick pass or fail, `--selftest` starts a copy on a free port, logs in, runs a
 recorded command and checks its output and prompt:
 

@@ -210,6 +210,7 @@ name, so for those use the by-path name, which follows the USB socket.
 | `--serial SN`         | Override profile serial number               |
 | `--list-profiles`     | List built-in profiles and exit              |
 | `--dump-profile NAME` | Print a profile as JSON and exit             |
+| `--check-profile FILE`| Check a JSON profile and replay its commands, then exit 0 (ok) or 1 (refused) |
 
 **Console login**
 
@@ -394,6 +395,33 @@ sudo tools/usb_cable.py release                       # everything it switched o
   sockets) do. Many cheap external hubs don't: the port reads off, but the adapter
   stays powered and the console server still sees it. Try `out` and watch the
   adapter's LED or the console server's port status.
+
+## Checking a profile
+
+`--check-profile FILE` checks a profile before you run or share it, and exits 1 with
+the reason when the simulator shouldn't run it:
+
+- valid JSON, an object, at most 256 KB
+- `engine` is `verbatim` or left out, and a Cisco profile's `base` and
+  `show_version_template` exist
+- no keys the simulator doesn't use (catches typos such as `promt`), and no keys
+  named like a secret (`password`, `community`, `token`...)
+- text fields are text, `commands` maps commands to text, `logout_commands` is a list,
+  `boot_duration` a number, `line_privilege` 1 or 15
+- a recorded profile has `hostname`, `prompt` and at least one command, and no two
+  commands that are the same after case and spacing
+- every recorded command (for a Cisco profile, the show commands and any custom
+  ones) runs in the simulator and resolves to its own output
+
+It also notes, without refusing, a prompt that doesn't show the hostname, a command
+that's also a logout command, and IP addresses outside the documentation ranges
+(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 198.18.0.0/15, 2001:db8::/32), which
+are worth replacing if the profile came from a real network.
+
+```
+$ python3 console_sim.py --check-profile edge-1.json
+edge-1.json: ok: EDGE-1 (verbatim, Junos 23.4R2), 6 commands replayed
+```
 
 ## Self-test
 

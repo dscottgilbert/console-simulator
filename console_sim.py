@@ -1822,6 +1822,199 @@ def is_loopback(host):
 
 
 # --------------------------------------------------------------------------
+# Profile checker (--check-profile)
+# --------------------------------------------------------------------------
+PROFILE_MAX_BYTES = 256 * 1024
+TEXT_KEYS = {"connect_text", "login_banner", "username_prompt", "password_prompt",
+             "login_success_text", "login_failed_text", "session_end_text",
+             "unknown_command_text", "boot_text"}
+INFO_KEYS = {"description", "provenance", "vendor", "model"}
+VERBATIM_KEYS = TEXT_KEYS | INFO_KEYS | {
+    "engine", "hostname", "prompt", "enable_prompt", "commands", "logout_commands",
+    "boot_duration", "boot_then_login", "line_privilege", "pid", "os_type", "version", "serial"}
+SECRET_KEY = re.compile(r"(?i)(pass(word|wd|phrase)?|secret|community|token|credential|private|psk|(^|_)key$)")
+DOC_V4 = ("192.0.2.", "198.51.100.", "203.0.113.")
+RX_V4 = re.compile(r"(?<![\w.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?![\w.]*\d)")
+RX_V6 = re.compile(r"(?i)(?<![\w:.])([0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?:/\d{1,3})?(?![\w:])")
+RX_VERSIONISH = re.compile(r"(?i)\b(version|ver|release|firmware|software|boot|rev|build|v)\W{0,3}$")
+
+
+def real_addresses(text):
+    """IP addresses in text that could be real: anything but documentation ranges
+    (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 198.18.0.0/15, 2001:db8::/32),
+    loopback, multicast, masks, link-local fe80::200:ff:fe00:x and version numbers."""
+    found = []
+    for m in RX_V4.finditer(text):
+        old = m.group(1)
+        if RX_VERSIONISH.search(text[max(0, m.start() - 12):m.start()]):
+            continue
+        ip = ipaddress.IPv4Address(old)
+        inv = (~int(ip)) & 0xFFFFFFFF
+        mask = int(ip) != 0 and (inv & (inv + 1)) == 0
+        if (ip.packed[0] == 0 or old == "255.255.255.255" or mask or old.startswith("255.")
+                or ip.is_loopback or ip.is_multicast or old.startswith(DOC_V4)
+                or ip in ipaddress.ip_network("198.18.0.0/15")):
+            continue
+        found.append(old)
+    for m in RX_V6.finditer(text):
+        try:
+            ip = ipaddress.IPv6Address(m.group(1))
+        except ValueError:
+            continue
+        if not (ip.is_unspecified or ip.is_loopback or ip.is_multicast
+                or ip in ipaddress.ip_network("2001:db8::/32")
+                or ip in ipaddress.ip_network("fe80::200:ff:fe00:0/112")):
+            found.append(m.group(1))
+    return found
+
+
+def _strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield k
+            yield from _strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from _strings(x)
+
+
+class _NullTransport:
+    def __init__(self):
+        self.out = []
+
+    def write(self, data):
+        self.out.append(data)
+
+    def set_lines(self, dtr, rts):
+        pass
+
+
+def check_profile(raw):
+    """Check a profile file's bytes. Returns (profile, notes); raises ValueError with
+    the reason when the simulator shouldn't run it."""
+    if len(raw) > PROFILE_MAX_BYTES:
+        raise ValueError(f"it's over {PROFILE_MAX_BYTES // 1024} KB, the most a profile can be")
+    try:
+        p = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise ValueError(f"it isn't valid JSON ({e})") from None
+    if not isinstance(p, dict):
+        raise ValueError("it must be a JSON object")
+    notes = []
+    engine = p.get("engine", "cisco")
+    if engine not in ("cisco", "verbatim"):
+        raise ValueError('engine must be "verbatim", or left out for a built-in profile with changes')
+    for k in p:
+        if SECRET_KEY.search(k) and not k.endswith("_prompt"):
+            raise ValueError(f"it has a key named like a secret ({k}); logins are set on the "
+                             "command line, not in a profile")
+    if engine == "verbatim":
+        missing = [k for k in ("hostname", "prompt", "commands") if k not in p]
+        if missing:
+            raise ValueError(f"a verbatim profile needs {', '.join(missing)}")
+        allowed = VERBATIM_KEYS
+    else:
+        base = p.get("base", "c9300")
+        if base not in PROFILES:
+            raise ValueError(f"base must be one of {', '.join(PROFILES)}")
+        allowed = set(PROFILES[base]) | TEXT_KEYS | INFO_KEYS | {
+            "base", "boot_duration", "boot_then_login", "line_privilege"}
+        tmpl = p.get("show_version_template", PROFILES[base]["show_version_template"])
+        if tmpl not in VERSION_TEMPLATES:
+            raise ValueError(f"show_version_template must be one of {', '.join(VERSION_TEMPLATES)}")
+    unknown = sorted(set(p) - allowed)
+    if unknown:
+        raise ValueError(f"the simulator doesn't use these keys (a typo?): {', '.join(unknown)}")
+    for k in (TEXT_KEYS | {"hostname", "prompt", "enable_prompt", "serial", "pid", "os_type",
+                           "version"}) & set(p):
+        if not isinstance(p[k], str):
+            raise ValueError(f"{k} must be text")
+    if "boot_duration" in p and (isinstance(p["boot_duration"], bool)
+                                 or not isinstance(p["boot_duration"], (int, float))
+                                 or p["boot_duration"] < 0):
+        raise ValueError("boot_duration must be a number of seconds")
+    if "boot_then_login" in p and not isinstance(p["boot_then_login"], bool):
+        raise ValueError("boot_then_login must be true or false")
+    if "line_privilege" in p and p["line_privilege"] not in (1, 15):
+        raise ValueError("line_privilege must be 1 or 15")
+    cmds = p.get("commands", {})
+    if not isinstance(cmds, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                             for k, v in cmds.items()):
+        raise ValueError("commands must map each command to the text it prints")
+    if engine == "verbatim":
+        if not cmds:
+            raise ValueError("commands is empty")
+        lc = p.get("logout_commands", ["exit"])
+        if not isinstance(lc, list) or not all(isinstance(x, str) for x in lc):
+            raise ValueError("logout_commands must be a list of commands")
+        for key in ("prompt", "enable_prompt"):
+            if key in p and not p[key].strip():
+                raise ValueError(f"{key} is empty")
+        if "{hostname}" not in p["prompt"] and p["hostname"] not in p["prompt"]:
+            notes.append("the prompt doesn't show the hostname, so --hostname won't change it")
+        seen = {}
+        for c in cmds:
+            n = VerbatimSession.norm(c)
+            if n in seen:
+                raise ValueError(f"commands '{seen[n]}' and '{c}' are the same command")
+            seen[n] = c
+            if n in {VerbatimSession.norm(x) for x in lc}:
+                notes.append(f"'{c}' is also a logout command, so its output never shows")
+    found = sorted({a for text in _strings(p) for a in real_addresses(text)})
+    if found:
+        notes.append(f"{len(found)} address(es) outside the documentation ranges, such as "
+                     f"{', '.join(found[:3])}: if they came from a real network, replace them "
+                     "with 192.0.2.x, 198.51.100.x, 203.0.113.x or 2001:db8::x before sharing")
+    # Replay: every recorded command (or, for a Cisco profile, the show commands)
+    # must run in the simulator and print something.
+    opts = parse_args(["--tcp", "0", "--login", "none", "--no-log-messages"])
+    try:
+        profile = load_profile(argparse.Namespace(profile="c9300", profile_file=None,
+                                                  hostname=None, serial=None), p)
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
+    t = _NullTransport()
+    cls = VerbatimSession if engine == "verbatim" else Session
+    sess = cls(t, profile, opts)
+    sess.priv, sess.state = 15, CLI
+    sess.last_activity = time.time()
+    lc = {VerbatimSession.norm(x) for x in profile.get("logout_commands", ["exit"])}
+    to_run = [c for c in cmds if VerbatimSession.norm(c) not in lc] if engine == "verbatim" else \
+        ["terminal length 0", "show version", "show inventory", "show running-config", *cmds]
+    for c in to_run:
+        t.out.clear()
+        try:
+            sess.execute(c)
+        except Exception as e:  # noqa: BLE001  a crash here would be a crash on a console
+            raise ValueError(f"'{c}' fails in the simulator: {type(e).__name__}: {e}") from None
+        if engine == "verbatim" and sess.unknown_commands:
+            raise ValueError(f"'{c}' doesn't resolve to its own recorded output")
+    return profile, notes, to_run
+
+
+def check_profile_main(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(PROFILE_MAX_BYTES + 1)
+        profile, notes, ran = check_profile(raw)
+    except OSError as e:
+        print(f"{path}: can't read it: {e.strerror}")
+        sys.exit(1)
+    except ValueError as e:
+        print(f"{path}: refused: {e}")
+        sys.exit(1)
+    what = " ".join(x for x in (profile.get("pid"), profile.get("os_type"), profile.get("version"))
+                    if x)
+    print(f"{path}: ok: {profile['hostname']} ({profile.get('engine', 'cisco')}"
+          f"{', ' + what if what else ''}), {len(ran)} command{'' if len(ran) == 1 else 's'} replayed")
+    for n in notes:
+        print(f"  note: {n}")
+    sys.exit(0)
+
+
+# --------------------------------------------------------------------------
 # Self-test: log in on a TCP console and check the device answers as itself
 # --------------------------------------------------------------------------
 RX_TELNET = re.compile(rb"\xff[\xfb-\xfe].|\xff[^\xfb-\xfe\xff]")
@@ -1978,12 +2171,13 @@ def selftest(args, argv, profile):
 # main
 # --------------------------------------------------------------------------
 
-def load_profile(args):
+def load_profile(args, data=None):
     base = args.profile
-    data = {}
+    data = {} if data is None else data
     if args.profile_file:
         with open(args.profile_file) as f:
             data = json.load(f)
+    if data:
         base = data.get("base", base)
     if data.get("engine") == "verbatim":
         missing = [k for k in ("hostname", "prompt", "commands") if k not in data]
@@ -2042,6 +2236,9 @@ def parse_args(argv=None):
     dev.add_argument("--serial", help="override profile serial number")
     dev.add_argument("--list-profiles", action="store_true")
     dev.add_argument("--dump-profile", metavar="NAME", help="print a profile as JSON and exit")
+    dev.add_argument("--check-profile", metavar="FILE",
+                     help="check a JSON profile (structure, types, prompts, size, addresses "
+                          "that look real) and replay its commands, then exit 0 or 1")
 
     auth = ap.add_argument_group("console login")
     auth.add_argument("--login", default="local", choices=["none", "line", "local"],
@@ -2143,6 +2340,8 @@ def main(argv=None):
         p = {"base": args.dump_profile, **p}
         print(json.dumps(p, indent=2))
         return
+    if args.check_profile:
+        check_profile_main(args.check_profile)
     if args.selftest:
         selftest(args, argv, load_profile(args))
     if not args.port and not args.tcp:
