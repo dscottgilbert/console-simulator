@@ -1710,6 +1710,159 @@ def is_loopback(host):
 
 
 # --------------------------------------------------------------------------
+# Self-test: log in on a TCP console and check the device answers as itself
+# --------------------------------------------------------------------------
+RX_TELNET = re.compile(rb"\xff[\xfb-\xfe].|\xff[^\xfb-\xfe\xff]")
+
+
+def fill_text(text, profile):
+    return text.replace("{hostname}", profile["hostname"]).replace(
+        "{serial}", str(profile.get("serial", "")))
+
+
+def selftest_check(host, port, profile, args, timeout=10.0):
+    """Log in on host:port the way a console server would, run one command and
+    check the answer. Returns (ok, message)."""
+    verbatim = profile.get("engine") == "verbatim"
+    if verbatim:
+        prompts = [fill_text(profile[k], profile).strip()
+                   for k in ("prompt", "enable_prompt") if profile.get(k)]
+    else:
+        prompts = [profile["hostname"] + ">", profile["hostname"] + "#"]
+    user_p = fill_text(profile.get("username_prompt", "Username: "), profile).strip()
+    pass_p = fill_text(profile.get("password_prompt", "Password: "), profile).strip()
+    deadline = time.time() + timeout
+    try:
+        conn = socket.create_connection((host, port), timeout=3)
+    except OSError as e:
+        return False, f"can't connect to {host}:{port}: {e.strerror or e}"
+    with conn:
+        buf = b""
+
+        def read_until(*marks):
+            nonlocal buf
+            while True:
+                text = RX_TELNET.sub(b"", buf).decode("latin-1")
+                if any(m and m in text for m in marks) or time.time() >= deadline:
+                    return text
+                conn.settimeout(max(0.05, min(0.5, deadline - time.time())))
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return text
+                if not chunk:
+                    return text
+                buf += chunk
+
+        def say(line):
+            nonlocal buf
+            buf = b""
+            conn.sendall(line.encode() + b"\r")
+
+        try:
+            say("")
+            text = read_until(user_p, pass_p, *prompts)
+            if not text.strip():
+                return False, (f"no answer on port {port} (unplugged from it, or another "
+                               "client is connected)")
+            if user_p and user_p in text and not any(p in text for p in prompts):
+                say(args.username)
+                text = read_until(pass_p, *prompts)
+            if pass_p and pass_p in text and not any(p in text for p in prompts):
+                say(args.password)
+                text = read_until(user_p, *prompts)
+            if not any(p in text for p in prompts):
+                return False, f"no CLI prompt on port {port}: the login was refused or timed out"
+            if verbatim:
+                cmds = [(c, t) for c, t in profile["commands"].items() if t.strip()]
+                cmd, recorded = next(
+                    (ct for ct in cmds if re.search(r"(?i)version|status", ct[0])),
+                    cmds[0] if cmds else next(iter(profile["commands"].items())))
+                say(cmd)
+                out = read_until(*prompts)
+                want = next((ln.strip() for ln in fill_text(recorded, profile).splitlines()
+                             if ln.strip()), "")
+                if want and want not in out:
+                    return False, f"'{cmd}' on port {port} didn't print its recorded output"
+                if not any(p in out for p in prompts):
+                    return False, f"'{cmd}' on port {port} didn't return to the prompt"
+                return True, f"{profile['hostname']} answered '{cmd}' on port {port}"
+            say("terminal length 0")
+            read_until(*prompts)
+            say("show version")
+            out = read_until(*prompts)
+            missing = [what for what, val in (("hostname", profile["hostname"]),
+                                              ("serial", profile.get("serial")))
+                       if val and str(val) not in out]
+            if missing:
+                return False, (f"show version on port {port} didn't name the device's "
+                               f"{' and '.join(missing)}")
+            return True, f"{profile['hostname']} answered show version on port {port}"
+        finally:
+            logout = (profile.get("logout_commands") or ["exit"])[0] if verbatim else "exit"
+            try:
+                conn.sendall(logout.encode() + b"\r")
+            except OSError:
+                pass
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def selftest(args, argv, profile):
+    """--selftest. With --tcp, check the simulator listening there; with no port,
+    start one with the same options on a free loopback port, check it, stop it."""
+    import subprocess
+    import tempfile
+    timeout = 10.0
+    if args.boot:
+        timeout += args.boot_duration if args.boot_duration is not None else \
+            float(profile.get("boot_duration", 0))
+    if args.tcp:
+        names = [None] * len(args.port) + list(args.tcp)
+        port = names[args.active] if 0 <= args.active < len(names) and names[args.active] \
+            else args.tcp[0]
+        host = "127.0.0.1" if args.bind in ("0.0.0.0", "::", "") else args.bind
+        ok, msg = selftest_check(host, port, profile, args, timeout)
+    elif args.port:
+        sys.exit("--selftest checks a TCP port: give --tcp, or no port to test a copy")
+    else:
+        port = free_port()
+        child_argv = [a for a in argv if a != "--selftest"]
+        cmd = [sys.executable, os.path.abspath(__file__), *child_argv,
+               "--tcp", str(port), "--bind", "127.0.0.1"]
+        with tempfile.TemporaryFile() as out:
+            child = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                up = time.time() + 5
+                while time.time() < up and child.poll() is None:
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                time.sleep(0.2)  # let it accept the probe connection and see it go
+                ok, msg = selftest_check("127.0.0.1", port, profile, args, timeout)
+            finally:
+                child.terminate()
+                try:
+                    child.wait(5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            if not ok:
+                out.seek(0)
+                tail = out.read().decode(errors="replace").splitlines()[-10:]
+                msg += "\n  simulator log:\n    " + "\n    ".join(tail)
+    print(f"selftest: {'ok' if ok else 'FAILED'}: {msg}")
+    sys.exit(0 if ok else 1)
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -1824,6 +1977,11 @@ def parse_args(argv=None):
                       help="don't print %%SYS-5-CONFIG_I style messages to the console")
     misc.add_argument("--log-file", help="also write the activity log to this file")
     misc.add_argument("--trace", action="store_true", help="log every byte in and out")
+    misc.add_argument("--selftest", action="store_true",
+                      help="log in, run show version (or a recorded profile's first "
+                           "command), check the device answers as itself and exit 0 or 1. "
+                           "With --tcp it checks the simulator on that port; with no port "
+                           "it starts a copy on a free loopback port")
     args = ap.parse_args(argv)
     try:
         args.password = secret_value(args.password, args.password_file,
@@ -1854,6 +2012,7 @@ def secret_value(value, path, env, flag):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     args = parse_args(argv)
 
     if args.list_profiles:
@@ -1865,6 +2024,8 @@ def main(argv=None):
         p = {"base": args.dump_profile, **p}
         print(json.dumps(p, indent=2))
         return
+    if args.selftest:
+        selftest(args, argv, load_profile(args))
     if not args.port and not args.tcp:
         sys.exit("Specify --port <serial device> or --tcp <port>")
 

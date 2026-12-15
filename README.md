@@ -240,6 +240,7 @@ the environment variable, then the default.
 | `--no-log-messages`  | Don't print `%SYS-5-CONFIG_I` style messages to the console |
 | `--log-file FILE`    | Also write the activity log to a file                |
 | `--trace`            | Log every byte in and out                            |
+| `--selftest`         | Log in, check the device answers as itself, exit 0 or 1 (see Self-test) |
 
 ## Supported commands
 
@@ -337,6 +338,28 @@ page can't drive the API.
 ```
 curl -s -X POST localhost:8765/move -H 'Content-Type: application/json' -d '{"port": 1}'
 ```
+
+## Self-test
+
+`--selftest` logs in the way a console server would, runs one command and exits 0
+when the device answers as itself, else 1 with the reason:
+
+- Built-in and Cisco-based profiles: `show version` must name the hostname and serial.
+- Recorded profiles: a command with recorded output (a `version` or `status` one
+  first) must print it and return to the prompt.
+
+```
+# Test a profile: starts a copy on a free loopback port, checks it, stops it
+python3 console_sim.py --profile-file edge-1.json --selftest
+
+# Check a simulator that's running on TCP port 2401 (a container health check, say)
+python3 console_sim.py --tcp 2401 --profile-file edge-1.json --password-file pw --selftest
+```
+
+Give it the profile and login options the device runs with. Against a running
+simulator it uses the `--active` port if that's TCP, else the first `--tcp` port. A
+TCP port takes one client at a time, so the check fails with "no answer" while a
+client is connected, and also while the device is unplugged from that port.
 
 ## Testing with a console server
 

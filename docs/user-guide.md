@@ -312,6 +312,13 @@ Commands match exactly first, then without any `| ...` suffix, then by unique
 abbreviation. Anything else gets `unknown_command_text` and is listed when the
 simulator exits, so the exit summary is your to-do list of captures.
 
+For a quick pass or fail, `--selftest` starts a copy on a free port, logs in, runs a
+recorded command and checks its output and prompt:
+
+```bash
+python3 console_sim.py --profile-file edge-1.json --login none --selftest
+```
+
 The verbatim engine has no `?` help, Tab completion, paging, config mode or `enable`
 command. To run at privilege 15 (and show `enable_prompt`), start with
 `--login local --privilege 15` or `--login none --line-privilege 15`.
