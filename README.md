@@ -184,6 +184,21 @@ logging work as in the Cisco engine.
 | `--xonxoff`               | Software flow control         | off     |
 | `--rtscts`                | Hardware flow control         | off     |
 | `--no-dtr` / `--no-rts`   | Leave DTR / RTS deasserted    | asserted |
+| `--wait-for-port`         | A serial port that isn't there, or goes away, is retried every 2 s instead of stopping the simulator | off |
+| `--pin-adapter`           | Linux: open each port only on the USB adapter it first opened on (implies `--wait-for-port`) | off |
+
+With `--wait-for-port` the simulator starts even if a USB adapter isn't plugged in,
+and keeps running when one is pulled: the session on that port ends, and the port
+opens again when the adapter is back. `GET /status` shows `"waiting": true` for a
+port in that state. The device keeps its state meanwhile (the port it's cabled to,
+config changes, uptime).
+
+`/dev/ttyUSB0` style names can move to another adapter when adapters come and go.
+`--pin-adapter` remembers the first adapter each port opened on (vendor and product
+ID, serial number, and the USB socket it's in, from sysfs) and won't open the port
+on any other. `/dev/serial/by-id/...` and `/dev/serial/by-path/...` names work too.
+Adapters with no serial number of their own (many clones) all get the same by-id
+name, so for those use the by-path name, which follows the USB socket.
 
 **Device**
 

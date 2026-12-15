@@ -109,6 +109,13 @@ to `ttyUSB1` when adapters are unplugged or the host reboots. Your user also nee
 access to serial ports: on Debian and Ubuntu, `sudo usermod -aG dialout $USER`,
 then log out and back in.
 
+For a lab rig that stays up, add `--wait-for-port`: the simulator starts without
+its adapter and picks the port up again when an adapter is unplugged and plugged
+back in. On Linux, `--pin-adapter` also refuses to open a port on any adapter but
+the one it first opened on, which matters when two adapters swap `ttyUSB` numbers.
+Adapters without a serial number of their own share one by-id name, so use the
+`/dev/serial/by-path/` name for those.
+
 ### Cabling
 
 A USB-serial adapter is wired like a laptop's serial port. So is a console server
@@ -515,6 +522,8 @@ included. Review them before sharing.
 |---|---|
 | `pyserial is required for serial mode` | `pip install pyserial` |
 | `Cannot open serial port: ... Permission denied` | Add your user to `dialout` (Debian, Ubuntu), then log out and back in |
+| The simulator stops when a USB adapter is unplugged | Add `--wait-for-port` |
+| `waiting: a different adapter ... is on it` with `--pin-adapter` | Another adapter took the port's name. Plug the original adapter back into the same USB socket, or restart without `--pin-adapter` to accept the new one |
 | `Cannot open serial port: ... Input/output error` on `/dev/ttyS0` | There's no physical port there. Use the adapter's `/dev/ttyUSB*`, `/dev/ttyACM*` or `/dev/serial/by-id/` path |
 | `Could not set DTR/RTS` warning | The adapter or virtual port has no modem control. Sessions work; unplug and power events won't show on the lines |
 | Garbled text, `Ignored N non-ASCII byte(s)` | Baud rate or framing mismatch. Match `--baud`, `--parity` and `--stopbits` to the console server port |
