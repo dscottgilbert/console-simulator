@@ -261,7 +261,13 @@ Changes last until the simulator exits, through logouts, power cycles and moves.
 ## 7. Recorded profiles for other vendors
 
 For devices other than Cisco, record their console output and replay it with the
-verbatim engine.
+verbatim engine. `profiles/` has seven ready-made ones.
+
+The fastest way to record a device you have is the capture kit in `tools/capture/`:
+it logs in over a serial port, SSH to a console server port or TCP, runs a list of
+read-only `show` commands for the vendor, scrubs hostnames, serials, MACs,
+addresses, users and secrets, and writes `profile.json`. Its README has the steps.
+The rest of this section builds a profile by hand.
 
 ### 1. Capture the output
 

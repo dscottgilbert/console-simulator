@@ -1,0 +1,16 @@
+# Juniper Junos (EX, QFX, SRX, MX). Read-only: show commands only.
+# A root login lands in the shell; "cli" starts the Junos CLI first.
+name: Juniper Junos
+os: Junos
+shell-escape: cli
+paging: set cli screen-length 0
+paging: set cli screen-width 0
+command: show version
+command: show chassis hardware
+command: show configuration
+command: show interfaces terse
+command: show interfaces descriptions
+command: show lldp neighbors
+command: show chassis alarms
+command: show system uptime
+logout: exit

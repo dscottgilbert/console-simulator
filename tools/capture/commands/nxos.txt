@@ -1,0 +1,18 @@
+# Cisco NX-OS (Nexus 3000, 5000, 7000, 9000). Read-only: show commands only.
+name: Cisco NX-OS
+os: NX-OS
+paging: terminal length 0
+paging: terminal width 511
+command: show version
+command: show inventory
+command: show hostname
+command: show running-config
+command: show interface brief
+command: show interface description
+command: show ip interface brief vrf all
+command: show vlan brief
+command: show cdp neighbors
+command: show lldp neighbors
+command: show module
+command: show clock
+logout: exit
