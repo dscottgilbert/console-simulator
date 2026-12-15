@@ -49,8 +49,11 @@ RX_DOMAIN_CFG = re.compile(r"(?i)\b(?:ip\s+domain[- ]name|ip\s+domain\s+name|dom
 RX_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 RX_CHASSIS_SERIAL = re.compile(r"(?i)(system serial number|chassis serial(?: number)?|processor board id|^S/N)"
                                r"(\s*[:=]\s*|\s+)\"?([A-Z0-9][A-Z0-9-]{5,23})\b")
+# A Lantronix device ID (the Lantronix OUI 00204A, then 26 letters and digits), bare or after a label. SLC, EMG and
+# Lantronix switch consoles show it, for example in Percepxion status and configuration.
+RX_DEVICE_ID = re.compile(r"\b00204A[A-Z0-9]{26}\b")
 # A neighbor's name: LLDP "System Name : x" or "SysName: x", CDP "Device ID: x". The device's own name in the same
-# form has become {hostname} by the time this runs.
+# form has become {hostname} by the time this runs, and a Lantronix device ID is handled above.
 RX_NEIGHBOR = re.compile(r"(?i)^(\s*(?:system\s*name|sysname|device\s*id)\s*:\s*)(\S.*?)(\s*)$")
 RX_SERIAL_LABEL = re.compile(r"(?i)(serial[\s_-]*(?:number|num|no\.?|#)?|\bS/?N|processor board id)(\s*[:=]\s*|\s{2,}|\s+is\s+)\"?([A-Z0-9][A-Z0-9-]{5,23})\b")
 RX_MAC = re.compile(r"(?i)\b(?:[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}|"
@@ -62,7 +65,8 @@ RX_REVIEW_SERIAL = re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{9,16
 RX_REVIEW_FQDN = re.compile(r"(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|local|lan|corp|internal|"
                             r"io|home|intra|priv|us|uk|de|edu|gov)\b")
 SAFE_DOMAINS = ("example.net", "example.com", "example.org", "cisco.com", "juniper.net", "arista.com",
-                "hpe.com", "arubanetworks.com", "tp-link.com", "fortinet.com")
+                "hpe.com", "arubanetworks.com", "tp-link.com", "fortinet.com", "lantronix.com",
+                "transition.com")
 
 
 def fit_sub(rx, fn, line, flags=0):
@@ -132,7 +136,7 @@ class Scrubber:
         self.serial = serial
         self.extra = list(extra or [])       # [(old, new), ...] from --scrub
         self.maps = {k: {} for k in ("hostname", "serial", "mac", "ipv4", "ipv6", "user",
-                                     "domain", "email", "extra", "neighbor")}
+                                     "domain", "email", "extra", "device id", "neighbor")}
         self.counts = {}
         self.secrets = []                    # (where, kind)
         self.v4_nets = {}
@@ -214,15 +218,21 @@ class Scrubber:
         for old, new in self.maps["user"].items():
             line = fit_sub(r"(?<![\w.@-])" + re.escape(old) + r"(?![\w.@-])",
                            lambda m: self._note("user", old, new), line)
+        line = fit_sub(RX_DEVICE_ID, self._device_id, line)
         line = RX_NEIGHBOR.sub(self._neighbor, line)
         line = fit_sub(RX_MAC, self._mac, line)
         line = fit_sub(RX_V6, self._v6, line)
         line = fit_sub(RX_V4, self._v4, line)
         return line
 
+    def _device_id(self, m):
+        old = m.group(0)
+        new = self.maps["device id"].get(old) or "00204ASIMDEVICE%017d" % (len(self.maps["device id"]) + 1)
+        return self._note("device id", old, new)
+
     def _neighbor(self, m):
         name = m.group(2)
-        if "{hostname}" in name or name.lower() in ("", "none", "n/a", "-"):
+        if "{hostname}" in name or name.startswith("00204ASIMDEVICE") or name.lower() in ("", "none", "n/a", "-"):
             return m.group(0)
         new = self.maps["neighbor"].get(name) or "neighbor-%d" % (len(self.maps["neighbor"]) + 1)
         return m.group(1) + self._note("neighbor", name, new) + m.group(3)
