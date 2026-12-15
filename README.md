@@ -176,13 +176,19 @@ logging work as in the Cisco engine.
 | `dcs-7050sx3-48yc8.json` | Arista 7050SX3-48YC8, EOS 4.29 | verbatim |
 | `aoscx-6300m-48g-4sfp56.json` | HPE Aruba 6300M, AOS-CX 10.13 | verbatim |
 | `fortigate-60f.json` | Fortinet FortiGate 60F, FortiOS 7.4 | verbatim |
+| `slc9016-16u-16e.json` | Lantronix SLC9016-16U-16E console server, 9.7.0.2R1 | verbatim |
+| `slc8032.json` | Lantronix SLC8032 console server, 9.7.0.6R4 | verbatim |
+| `emg7500.json` | Lantronix EMG7500 edge management gateway, 9.7.0.2R3 | verbatim |
+| `sm24tbt4xpa.json` | Lantronix SM24TBT4XPA managed switch, 8.50 | verbatim |
 
 ```
 python3 console_sim.py --tcp 2323 --profile-file profiles/qfx10002-72q.json
 ```
 
 Six are derived from Apache-2.0 test data in Oxidized, ntc-templates and Unicon; the
-3560CG was recorded from lab hardware and scrubbed. Each profile's `provenance` block
+3560CG and the four Lantronix profiles were recorded from lab hardware with the capture
+kit and scrubbed. The Lantronix console server profiles use the SLC login (`login:`)
+and `[hostname]>` prompt. Each profile's `provenance` block
 records its source and what was changed, and `profiles/THIRD_PARTY_NOTICES.md` has the
 attributions. Every profile passes `--check-profile` and `--selftest`.
 

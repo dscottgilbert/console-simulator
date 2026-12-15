@@ -1,0 +1,37 @@
+{
+  "engine": "verbatim",
+  "vendor": "Lantronix",
+  "model": "SLC9016-16U-16E",
+  "pid": "SLC9016-16U-16E",
+  "version": "9.7.0.2R1",
+  "os_type": "SLC",
+  "description": "Lantronix SLC 9000 console server, 32 serial ports (16 RJ45, 16 USB) and a 16-port switch. Its own output reports the model as SLC9032, the total serial port count.",
+  "hostname": "LAB-DEVICE",
+  "serial": "SIMSN0000",
+  "prompt": "[{hostname}]> ",
+  "username_prompt": "\rlogin: ",
+  "password_prompt": "Password: ",
+  "login_success_text": "\n\r\n\r\nWelcome to the Lantronix SLC9000 Advanced Console Manager\r\nModel Number: SLC9016-16U-16E\r\nPercepxion: registered to cloud: percepxion.ai\r\nFor a list of commands, type 'help'.\r\n",
+  "unknown_command_text": "Unknown parameter: '{command}'\r\n",
+  "session_end_text": "Logging out...\r\n\r\n\r\n\r\nWelcome to the SLC\n\n\rlogin: ",
+  "logout_commands": [
+    "exit",
+    "logout",
+    "quit"
+  ],
+  "commands": {
+    "admin version": "___Current Version_____________________________________________________________\nModel: SLC9032\nFirmware Version: 9.7.0.2R1\nFirmware Updated: Thu Nov 12 08:10:40 2026\nOS Version: IT Management Gateway OS 7.0\nBootloader Version: 2.0.0.0R14\nEC Version: 2.1\nSecure Boot: Enabled\nS/N: {serial}\nDevice ID: 00204ASIMDEVICE00000000000000001\nMemory: 8 GB\nFlash Size: 128 GB, Kingston-Y29128 (Revision 0x8)\nPower Supply: AC, 2 power supplies\nNumber of External USB Ports: 2\nCellular Modem: Not Installed\nEthernet Switch: Installed, 16 ports\nEth1 HW Address: 02:00:00:00:00:01\nEth2 HW Address: 02:00:00:00:00:02\nEth3 HW Address: 02:00:00:00:00:03\nEth4 HW Address: 02:00:00:00:00:04\nEthernet Switch HW Address: 02:00:00:00:00:05\nMain Board Revision: unknown\nNIC Board Eth3 SFP: [none]\nNIC Board Eth4 SFP: [none]\nI/O Module Type(s): RJ45-16, USB-16, ETH-16\nI/O Module Revision(s): 16SPF, 16UBB, 16ESB \nI/O Module Part Number(s): , , \nI/O Module Serial Number(s): , , \nAdmin Password <removed> to Device: Enabled\nUptime: 0 days, 0 hours, 12 minutes\nLast Boot: 12/11/26 22:45:55\nLast Restart Reason: Reboot\nLast Power Outage Event: 12/05/26 23:29:59 to 12/05/26 23:30:01\nLast Power Outage Length: 0 hours, 0 minutes, 2 seconds\nSoftware Revisions:\n  Kernel: 6.6.52\n  Web/TLS: OpenSSL 3.4.1 11 Feb 2025 (Library: OpenSSL 3.4.1 11 Feb 2025)\n  SSH/TLS: OpenSSH_10.0p2, OpenSSL 3.4.1 11 Feb 2025\n  Telnet: netkit-telnet-0.17\n  NTP: ntpd 4.2.8p18@1.4062-o Tue Sep  1 20:38:44 UTC 2026 (1)\n  RIP: 9.1.3\n  Web Server: mini_httpd/1.30\n  LDAP: 153\n  RADIUS: 3.0.0\n  TACACS+: 1.6.0\n  ttyd: 1.7.7\n  VPN: Linux strongSwan U5.9.14/K6.6.52\n  Expect: 5.45.4\n  Tcl: 8.6\n  Python: 3.13.2\n  Dnsmasq: 2.90\n  Syslog: 2.7.1\n  Docker: 27.5.1\n\nBootloader Configuration:\n  Number of Ports: 32\n  Model Number: 155\n  Product Name: SLC\n  Options: 00000000000000000000000000ffff02\n  Features: 0xffff\n",
+    "show network port 1": "___Current Ethernet Settings___________________________________________________\nIPv6: enabled\nEthernet Port 1: DHCP enabled\nIP Address: 192.0.2.75      Subnet Mask: 255.255.255.0\nIPv6 Address: 2001:db8::1/64 Scope:Global\nIPv6 Address: fe80::200:ff:fe00:2/64 Scope:Link\nMode: Auto-negotiate (Auto-negotiation: Yes, Speed: 1000Mb/s, Duplex: Full)\nMTU: 1500\nHW Address: 02:00:00:00:00:01\nMulticast Group Address: 239.255.255.251\nMulticast Group Address: 224.0.0.1\nLink State: Up\nEthernet Counters:\n  Rx Bytes: 171394\n  Rx Packets: 1256\n  Rx Errors: 0\n  Rx Multicast: 0\n  Tx Bytes: 179519\n  Tx Packets: 618\n  Tx Errors: 0\n",
+    "show network port 2": "___Current Ethernet Settings___________________________________________________\nIPv6: enabled\nEthernet Port 2: DHCP enabled\nIP Address: <none>  Subnet Mask: <none>\nIPv6 Address: <none>\nMode: Auto-negotiate (Auto-negotiation: Yes, Speed: Unknown!, Duplex: Unknown! (255))\nMTU: 1500\nHW Address: 02:00:00:00:00:02\nMulticast Group Address: 224.0.0.1\nLink State: Down\nEthernet Counters:\n  Rx Bytes: 0\n  Rx Packets: 0\n  Rx Errors: 0\n  Rx Multicast: 0\n  Tx Bytes: 0\n  Tx Packets: 0\n  Tx Errors: 0\n",
+    "show deviceport names": "___Current Device Port Names___________________________________________________\n01- Port-01                        17- Port-17\n02- Port-02                        18- Port-18\n03- Port-03                        19- Port-19\n04- Port-04                        20- Port-20\n05- Port-05                        21- Port-21\n06- Port-06                        22- Port-22\n07- Port-07                        23- Port-23\n08- Port-08                        24- Port-24\n09- Port-09                        25- Port-25\n10- Port-10                        26- Port-26\n11- Port-11                        27- Port-27\n12- Port-12                        28- Port-28\n13- Port-13                        29- Port-29\n14- Port-14                        30- Port-30\n15- Port-15                        31- Port-31\n16- Port-16                        32- Port-32\n",
+    "show datetime": "Date/Time: Fri Dec 11 22:57:30 2026\nTimezone: GMT\nUptime: 0 days, 0 hours, 12 minutes\n"
+  },
+  "provenance": {
+    "source": "console capture from lab hardware",
+    "captured_utc": "2026-12-11T22:57:39Z",
+    "via": "ssh to a console-server port",
+    "tool": "console-simulator capture kit 1",
+    "command_file": "slc",
+    "scrubbed": "hostname, serial numbers, MAC and IP addresses, user names, domain names, secrets, SNMP location and contact"
+  }
+}
