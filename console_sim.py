@@ -1770,14 +1770,21 @@ def parse_args(argv=None):
                       help="none = straight to prompt; line = Password: only; "
                            "local = Username:/Password:")
     auth.add_argument("--username", default="cisco")
-    auth.add_argument("--password", default="cisco")
+    auth.add_argument("--password", default=None,
+                      help="login / line password (default cisco)")
+    auth.add_argument("--password-file", metavar="FILE",
+                      help="read the password from a file (or set CONSOLE_SIM_PASSWORD), "
+                           "so it doesn't show in the process list")
     auth.add_argument("--privilege", type=int, default=1, choices=[1, 15],
                       help="privilege level of --username after login")
     auth.add_argument("--line-privilege", type=int, choices=[1, 15], default=None,
                       help="privilege level with --login none (default: the profile's "
                            "line_privilege, else 1)")
-    auth.add_argument("--enable-secret", default="cisco",
+    auth.add_argument("--enable-secret", default=None,
                       help="enable secret ('' = enable without a password)")
+    auth.add_argument("--enable-secret-file", metavar="FILE",
+                      help="read the enable secret from a file (or set CONSOLE_SIM_ENABLE_SECRET); "
+                           "an empty file means enable without a password")
     auth.add_argument("--exec-timeout", type=float, default=0,
                       help="minutes of inactivity before logout (0 = never)")
 
@@ -1810,7 +1817,33 @@ def parse_args(argv=None):
                       help="don't print %%SYS-5-CONFIG_I style messages to the console")
     misc.add_argument("--log-file", help="also write the activity log to this file")
     misc.add_argument("--trace", action="store_true", help="log every byte in and out")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    try:
+        args.password = secret_value(args.password, args.password_file,
+                                     "CONSOLE_SIM_PASSWORD", "--password")
+        args.enable_secret = secret_value(args.enable_secret, args.enable_secret_file,
+                                          "CONSOLE_SIM_ENABLE_SECRET", "--enable-secret")
+    except ValueError as e:
+        ap.error(str(e))
+    return args
+
+
+def secret_value(value, path, env, flag):
+    """A password from the command line, a file or the environment, in that order,
+    else the default "cisco". A file holds the value on its first line."""
+    if value is not None and path:
+        raise ValueError(f"give {flag} or {flag}-file, not both")
+    if value is not None:
+        return value
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.readline().rstrip("\r\n")
+        except OSError as e:
+            raise ValueError(f"can't read {flag}-file {path}: {e.strerror}") from None
+    if env in os.environ:
+        return os.environ[env]
+    return "cisco"
 
 
 def main(argv=None):

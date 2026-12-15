@@ -203,10 +203,16 @@ logging work as in the Cisco engine.
 | `--login MODE`    | `none` = straight to prompt, `line` = Password only, `local` = Username/Password | `local` |
 | `--username`      | Login username                                                      | `cisco` |
 | `--password`      | Login / line password                                               | `cisco` |
+| `--password-file FILE` | Read the password from the first line of a file (or set `CONSOLE_SIM_PASSWORD`) | |
 | `--privilege`     | Privilege level after login (1 or 15)                               | `1`     |
 | `--line-privilege`| Privilege level with `--login none` (1 or 15)                       | profile, else `1` |
 | `--enable-secret` | Enable secret (`''` = enable without a password)                    | `cisco` |
+| `--enable-secret-file FILE` | Read the enable secret from a file (or set `CONSOLE_SIM_ENABLE_SECRET`); an empty file = enable without a password | |
 | `--exec-timeout`  | Minutes of inactivity before logout (0 = never)                     | `0`     |
+
+A password given with `--password` shows in `ps` and the process list. The file and
+environment forms keep it off the command line. The order is: the option, the file,
+the environment variable, then the default.
 
 **Power and boot**
 

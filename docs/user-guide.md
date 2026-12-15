@@ -178,6 +178,10 @@ simulator logs a warning about DTR and RTS and carries on.
 - Defaults are user `cisco`, password `cisco`, enable secret `cisco`. Change them with
   `--username`, `--password` and `--enable-secret`. `--enable-secret ''` makes
   `enable` work without a password.
+- To keep passwords out of `ps` and the process list, put each on the first line of
+  a file and use `--password-file` and `--enable-secret-file`, or set
+  `CONSOLE_SIM_PASSWORD` and `CONSOLE_SIM_ENABLE_SECRET`. An empty enable secret
+  file works like `--enable-secret ''`.
 - Three failed logins end the session, as on a real device.
 - `--exec-timeout 5` logs an idle session out after 5 minutes.
 - A session starts when the simulator receives Return, as a real console does. A
